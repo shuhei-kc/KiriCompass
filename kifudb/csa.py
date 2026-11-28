@@ -313,10 +313,7 @@ def parse_csa(text: str, source_name: str = "") -> GameRecord:
         rec.evals = [None] * (len(csa_moves) + 1)
         rec.pvs = [[] for _ in range(len(csa_moves) + 1)]
         _attach_analysis(rec, pos, 0, eval_comments)
-    prev_pos = None
     for color, frm, to, ptype in csa_moves:
-        if has_analysis:
-            prev_pos = pos.copy()
         try:
             rec.moves.append(pos.push_csa(color, frm, to, ptype))
         except (ValueError, KeyError) as exc:
@@ -326,14 +323,17 @@ def parse_csa(text: str, source_name: str = "") -> GameRecord:
             slot = len(rec.moves)
             entry = eval_comments.get(slot)
             if entry is not None and _pv_starts_with(entry[1], rec.moves[-1]):
-                # 一部のエンジンは「自分の指し手の直後」に、その手を指す
-                # 前の局面の解析を書く (PVが直前の自手から始まるのが特徴。
-                # 直前に指された手をもう一度指すことは物理的に不可能なので
-                # 誤検出はない)。1スロット前の局面に付け替える。
-                if rec.evals[slot - 1] is None and not rec.pvs[slot - 1]:
-                    rec.evals[slot - 1] = entry[0]
-                    if entry[1]:
-                        rec.pvs[slot - 1] = parse_pv_tokens(entry[1], prev_pos)
+                # 一部のエンジン (YowauraOu 等) は「自分の指し手の直後」に、
+                # その手から始まる読み筋を書く (直前に指された手をもう一度
+                # 指すことは物理的に不可能なので誤検出はない)。スロットは
+                # 動かさず、書かれた位置 = 指した後の局面のまま置き、既に
+                # 指された先頭の1手だけを外す。1つ前のスロットへ付け替えると
+                # 相手の解析と衝突して片方を捨てることになり、相手が書くか
+                # どうかで結果も変わってしまうため。
+                rec.evals[slot] = entry[0]
+                rest = entry[1].split(None, 1)
+                if len(rest) == 2:
+                    rec.pvs[slot] = parse_pv_tokens(rest[1], pos)
                 continue
             _attach_analysis(rec, pos, slot, eval_comments)
 
