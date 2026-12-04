@@ -233,3 +233,9 @@ GUIを使わずに、同じ処理をCLIから実行できる。
   (既定は小さめに固定してあり、増やすかどうかは利用者の判断に委ねる)。
 - 取り込みで何が起きたかは `runtime/kiricompass.log` に残る (GUIのログ窓を
   閉じても・途中で落ちても追える)。CLIの `build_db.py` は `--log` で同じ内容を出せる。
+
+## ライセンス
+
+MIT ([LICENSE](LICENSE))。`kifudb/ki2.py` の方向修飾 (左・右・直・上・引・寄) の判定は
+[tsshogi](https://github.com/sunfish-shogi/tsshogi) (MIT, Copyright (c) 2023 Kubo, Ryosuke) から移植したもの。
+著作権表示・ライセンスと、参考にしたものは [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

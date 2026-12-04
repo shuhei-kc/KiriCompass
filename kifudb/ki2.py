@@ -1,10 +1,35 @@
+# 方向修飾の判定 (_direction_modifier) は tsshogi の getDirectionModifier
+# (src/text.ts) を Python に移植したもの。tsshogi の著作権表示とライセンス:
+#
+#   Copyright (c) 2023 Kubo, Ryosuke
+#
+#   Permission is hereby granted, free of charge, to any person obtaining a copy
+#   of this software and associated documentation files (the "Software"), to deal
+#   in the Software without restriction, including without limitation the rights
+#   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+#   copies of the Software, and to permit persons to whom the Software is
+#   furnished to do so, subject to the following conditions:
+#
+#   The above copyright notice and this permission notice shall be included in all
+#   copies or substantial portions of the Software.
+#
+#   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+#   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+#   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+#   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+#   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+#   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+#   SOFTWARE.
+#
+# (THIRD_PARTY_NOTICES.md にも載せている)
+
 """KI2 (棋譜表記) move formatting: ☗７六歩 / ☖同　銀 / ☗５八金左 など.
 
 日本将棋連盟の表記規則に従い、同じ地点へ動ける同種の駒がある場合のみ
 左/右/直/上/引/寄 を付け、盤上の駒でも到達できる地点への駒打ちにのみ
 打 を付ける。成れる手を成らなかった場合は 不成 を付ける。
-方向修飾のアルゴリズムは tsshogi (ShogiHome) の実装と同じ挙動になるよう
-移植し、照合テスト済み。依存ライブラリなし。
+方向修飾のアルゴリズムは tsshogi (MIT) の getDirectionModifier を移植した
+もので (著作権表示は上)、照合テスト済み。依存ライブラリなし。
 """
 
 from __future__ import annotations
