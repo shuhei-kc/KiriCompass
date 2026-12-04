@@ -1,9 +1,8 @@
 """Minimal shogi position replay for kifu ingestion.
 
-Pure-Python fallback backend. In production, the cshogi backend
-(backend_cshogi.py) is preferred for speed; this module keeps the tool
-working with zero native dependencies and defines the reference
-semantics for position keys and 16-bit move encoding.
+Pure-Python implementation with zero native dependencies (cshogi is not
+used; see DESIGN.md). This module defines the reference semantics for
+position keys and 16-bit move encoding.
 
 Square index: sq = file_index * 9 + rank_index
   file_index 0..8 = files 1..9 (right to left)
