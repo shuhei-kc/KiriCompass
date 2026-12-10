@@ -19,7 +19,8 @@ DEFAULT_PAGE_SIZE = 1000
 # 電竜戦はTSEC (指定局面戦中心の企画。序盤統計の意味が本戦と異なる) を
 # 別キーに分ける。DBの source 列は 'denryusen' のままで、島表の計算時に
 # event 接頭辞 (drNtsec) で細分する仮想キー — DB分割や再構築は不要。
-KNOWN_SOURCES = ("floodgate", "wcsc", "denryusen", "denryusen_tsec")
+KNOWN_SOURCES = ("floodgate", "wcsc", "denryusen", "denryusen_tsec",
+                 "shogizone")
 
 def is_tsec_event(event: str) -> bool:
     """電竜戦eventがTSEC (指定局面戦企画) のものか。
@@ -164,6 +165,8 @@ def game_url(source: str, event: str, started_at: str = "",
     """Public game-viewer URL for a stored game, when one exists.
 
     - floodgate/wdoor: https://wdoor.c.u-tokyo.ac.jp/shogi/x/YYYY/MM/DD/<event>.html
+    - ShogiZone: https://shogizone.com/shogi/x/YYYY/MM/DD/<event>.html
+      (floodgate と同じ形。日付は日本時間の開始日)
     - 電竜戦: https://denryu-sen.jp/denryusen/<tournament>/dist/#/<event>[/<ply>]
       (the viewer accepts a move-number anchor; tournament id needs mapping,
       e.g. event prefix 'dr5prd' -> path 'dr5_production')
@@ -176,6 +179,9 @@ def game_url(source: str, event: str, started_at: str = "",
     if source in ("floodgate", "wdoor") and started_at:
         date_dir = started_at[:10].replace("-", "/")
         return f"https://wdoor.c.u-tokyo.ac.jp/shogi/x/{date_dir}/{event}.html"
+    if source == "shogizone" and started_at:
+        date_dir = started_at[:10].replace("-", "/")
+        return f"https://shogizone.com/shogi/x/{date_dir}/{event}.html"
     if source == "denryusen":
         tournament = _denryusen_tournament(event)
         if tournament is None:
@@ -196,10 +202,13 @@ def game_url(source: str, event: str, started_at: str = "",
 def tournament_label(source: str, event: str) -> str:
     """Short tournament id for display/post text.
 
-    floodgate -> "floodgate", WCSC -> "WCSC35", 電竜戦 -> "dr6_production" 等。
+    floodgate -> "floodgate", ShogiZone -> "ShogiZone", WCSC -> "WCSC35",
+    電竜戦 -> "dr6_production" 等。
     """
     if source in ("floodgate", "wdoor"):
         return "floodgate"
+    if source == "shogizone":
+        return "ShogiZone"
     prefix = event.split("+", 1)[0]
     if source == "denryusen":
         return _denryusen_tournament(event) or prefix
@@ -473,7 +482,8 @@ class PrecedentReader:
                     tsec = _TSEC_SQL.replace("event", "g.event")
                     parts = []
                     names = ",".join(f"'{s}'" for s in sources
-                                     if s in ("floodgate", "wcsc"))
+                                     if s in ("floodgate", "wcsc",
+                                              "shogizone"))
                     if names:
                         parts.append(f"g.source IN ({names})")
                     has_dr = "denryusen" in sources
@@ -486,7 +496,8 @@ class PrecedentReader:
                         parts.append(f"(g.source = 'denryusen' AND {tsec})")
                     if "other" in sources:
                         parts.append("g.source NOT IN "
-                                     "('floodgate','wcsc','denryusen')")
+                                     "('floodgate','wcsc','denryusen',"
+                                     "'shogizone')")
                     condition += "AND (" + (" OR ".join(parts) or "0") + ")"
             rows = self.conn.execute(
                 "SELECT g.game_id, g.event, g.source, g.started_at, "

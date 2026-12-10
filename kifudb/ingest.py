@@ -39,6 +39,8 @@ PARSER_VERSION = 2
 # - 電竜戦:     <大会接頭辞>+...+<開始時刻14桁>。接頭辞は dr<数字> で始まる
 #               もの (将来の大会名への余裕) か、既知の変則接頭辞
 #               (獅子王戦・後援大会等 → query.py の解決表)
+# - ShogiZone:  shogizone+<対局条件>+<先手>+<後手>+<開始時刻14桁>
+#               (floodgate と同じ形。'+' 区切りで5個以上まで要求する)
 _TS_TAIL_RE = re.compile(r"\+\d{14}$")
 _WCSC_EVENT_RE = re.compile(r"^wcs[co]\d+[+_]|^wcsc_f\d", re.I)
 # CSA公式棋譜集のファイル名。33回以降で従来の +/_ 区切りとは
@@ -67,6 +69,9 @@ def detect_source(event_or_name: str) -> str:
     event = event_or_name
     if event.lower().startswith("wdoor+") and _TS_TAIL_RE.search(event):
         return "floodgate"
+    if (event.lower().startswith("shogizone+") and _TS_TAIL_RE.search(event)
+            and len(event.split("+")) >= 5):
+        return "shogizone"
     if _WCSC_EVENT_RE.match(event) or _WCSC_OFFICIAL_FILE_RE.match(event):
         return "wcsc"
     if _TS_TAIL_RE.search(event):
