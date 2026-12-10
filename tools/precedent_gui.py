@@ -164,6 +164,17 @@ DEFAULT_PUBLIC_DB = Path(__file__).resolve().parent.parent / "data" / "csa.db"
 # 取得ほど明示的なユーザー操作で行う (常駐ポーリングではなく「ユーザーの
 # 操作に応えて取りに行く」道具に留めるための方針)。
 STARTUP_CHECK_MAX_DAYS = 7
+# 出典の絞り込みの枠: (出典キーの組, 表示名)。floodgate と ShogiZone は
+# どちらも日々の逐次更新で入るので1つの枠にまとめる — 別々に選べると、
+# 出典が日ごとに入れ替わるぶん絞り込みの区間条件が細切れになる
+# (kifudb/query.py _source_condition)。出典キー自体は query.py のまま。
+SOURCE_FILTER_GROUPS = (
+    (("floodgate", "shogizone"), "floodgate / ShogiZone"),
+    (("wcsc",), "WCSC"),
+    (("denryusen",), "電竜戦 (TSEC以外)"),
+    (("denryusen_tsec",), "電竜戦 (TSEC)"),
+    (("other",), "その他"),
+)
 # 島表 (出典→game_id区間) の永続キャッシュ。DBが変わらない限り起動時の
 # 再計算 (gamesテーブル全走査) を丸ごと省ける。
 INTERVALS_CACHE_PATH = RUNTIME_DIR / "source_intervals.json"
@@ -517,14 +528,11 @@ class PrecedentViewer:
         filter_row = ttk.Frame(prec_frame)
         filter_row.pack(side=tk.TOP, fill=tk.X, padx=4, pady=(2, 0))
         ttk.Label(filter_row, text="出典:").pack(side=tk.LEFT)
-        self.source_filter_vars: dict[str, tk.BooleanVar] = {}
-        for key, label in (("floodgate", "floodgate"),
-                           ("shogizone", "ShogiZone"), ("wcsc", "WCSC"),
-                           ("denryusen", "電竜戦 (TSEC以外)"),
-                           ("denryusen_tsec", "電竜戦 (TSEC)"),
-                           ("other", "その他")):
+        # 枠 (出典キーの組) -> チェックの状態。1つの枠が複数の出典キーを持てる。
+        self.source_filter_vars: dict[tuple, tk.BooleanVar] = {}
+        for keys, label in SOURCE_FILTER_GROUPS:
             var = tk.BooleanVar(value=True)
-            self.source_filter_vars[key] = var
+            self.source_filter_vars[keys] = var
             ttk.Checkbutton(filter_row, text=label, variable=var,
                             command=self._on_filter_toggle).pack(
                 side=tk.LEFT, padx=(6, 0))
@@ -1025,8 +1033,10 @@ class PrecedentViewer:
 
         self._db_jobs.put(("floodgate", job))
 
-    def _enqueue_shogizone(self, label: str, days: int = 2,
+    def _enqueue_shogizone(self, label: str, days: "int | None" = None,
                            quiet: bool = False) -> None:
+        """ShogiZone更新をキューに積む。days が None なら、DBの最新対局からの
+        空きで照合する日数を決める (手動の「今すぐ更新」)。"""
         if self._shogizone_queued:
             self._ulog(f"[ShogiZone] 既にジョブが待機中のためスキップ ({label})")
             return
@@ -1038,13 +1048,27 @@ class PrecedentViewer:
         def job():
             if not self._sfen_guard(db_path, "公開前例DB", quiet=quiet):
                 return
-            self._ulog(f"[ShogiZone] 更新開始 ({label}, 過去{days}日分を照合)")
-            # 手動の更新も含めて「今日は確認した」と記録する (起動時は1日1回まで)
-            self._shogizone_last_check = f"{datetime.now():%Y-%m-%d}"
-            self.root.after(0, self._save_config)
+            scan_days = days
+            if scan_days is None:
+                gap = shogizone.days_behind(db_path)
+                scan_days, cut = shogizone.catch_up_days(
+                    gap, STARTUP_CHECK_MAX_DAYS)
+                if cut:
+                    self._ulog(f"[ShogiZone] 最終取り込みから{gap}日空いています。"
+                               f"照合するのは直近{scan_days}日分だけです。"
+                               "それより前の分は https://shogizone.com/ の"
+                               "年別まとめ (7z) を展開し、「DB更新...」の"
+                               "フォルダ取り込みで入れてください")
+            self._ulog(f"[ShogiZone] 更新開始 ({label}, 過去{scan_days}日分を照合)")
             result = shogizone.update_once(
-                db_path, SHOGIZONE_MIRROR, days=days,
+                db_path, SHOGIZONE_MIRROR, days=scan_days,
                 log_line=lambda m: self._ulog(f"[ShogiZone] {m}"))
+            if result.checked:
+                # 一覧が取れた回だけ「今日は確認した」と記録する (手動の更新も
+                # 含む。起動時は1日1回まで)。打ち切った回・全滅した回は
+                # 記録しないので、次の起動でもう一度確認する。
+                self._shogizone_last_check = f"{datetime.now():%Y-%m-%d}"
+                self.root.after(0, self._save_config)
             self._after_db_update(
                 db_path, changed=bool(result.ingest and result.ingest.added))
 
@@ -1187,10 +1211,10 @@ class PrecedentViewer:
     def _startup_shogizone_check(self) -> None:
         """起動時のShogiZone確認。1日1回までにする。
 
-        その日すでに確認していれば (手動の更新も含む) 何もしない。遡るのは
-        floodgateと同じく最大 STARTUP_CHECK_MAX_DAYS 日。それより空いていたら
-        取りに行かず、年ごとのまとめ (7z) をフォルダ取り込みするよう案内する
-        (1回の取得で全部入る)。
+        その日すでに確認していれば (手動の更新も含む) 何もしない。照合する
+        日数は「DBの最新対局から空いた日数 + 2」(shogizone.catch_up_days)。
+        それが STARTUP_CHECK_MAX_DAYS を超えるなら取りに行かず、年ごとの
+        まとめ (7z) をフォルダ取り込みするよう案内する (1回の取得で全部入る)。
         ShogiZone棋譜が1局も無いDBでも取りに行かず、案内だけ出す (1日1回) —
         取り込みは本人の操作 (フォルダ取り込みか「今すぐ更新」) で始める。
         floodgateと違い、関心の無い利用者の起動で数百局を自動取得しないため。"""
@@ -1210,18 +1234,18 @@ class PrecedentViewer:
                            "https://shogizone.com/ の年別まとめ (7z) を展開して"
                            "「DB更新...」のフォルダ取り込みで入れるか、"
                            "ShogiZone の「今すぐ更新」(直近2日分) を使ってください")
+                # (手動の更新は、棋譜の無いDBでは今日と昨日だけ照合する)
                 # 案内も1日1回まで
                 self._shogizone_last_check = f"{datetime.now():%Y-%m-%d}"
                 self.root.after(0, self._save_config)
                 return
-            elif gap + 1 > STARTUP_CHECK_MAX_DAYS:
+            days, cut = shogizone.catch_up_days(gap, STARTUP_CHECK_MAX_DAYS)
+            if cut:
                 self._ulog(f"[ShogiZone] 最終取り込みから{gap}日空いています。"
                            "起動時チェックの対象外のため、"
                            "https://shogizone.com/ の年別まとめ (7z) を展開し、"
                            "「DB更新...」のフォルダ取り込みで追いついてください")
                 return
-            else:
-                days = max(gap + 1, 2)  # +1=日付跨ぎの余裕
             self.root.after(0, lambda: self._enqueue_shogizone(
                 "起動時", days=days, quiet=True))
 
@@ -1383,11 +1407,12 @@ class PrecedentViewer:
                    command=lambda: self._enqueue_shogizone("手動")).pack(
             anchor=tk.W)
         ttk.Label(sz_frame,
-                  text="起動時の確認 (上のチェック) は、ShogiZone では1日1回まで・"
-                       f"最大{STARTUP_CHECK_MAX_DAYS}日。ShogiZoneの棋譜がまだ無いDBでは"
-                       "起動時には取得しません。過去の棋譜は "
+                  text="照合するのは、DBの最新対局から空いた日数 + 2日分 "
+                       f"(最大{STARTUP_CHECK_MAX_DAYS}日)。それより前の棋譜は "
                        "https://shogizone.com/ の年別まとめ (7z) を展開して、"
-                       "上の「フォルダ取り込み」で入れてください。",
+                       "上の「フォルダ取り込み」で入れてください。"
+                       "起動時の確認 (上のチェック) は1日1回までで、"
+                       "ShogiZoneの棋譜がまだ無いDBでは取得しません。",
                   foreground="gray", wraplength=self._px(620), justify=tk.LEFT).pack(
             anchor=tk.W, pady=(6, 0))
 
@@ -1848,9 +1873,10 @@ class PrecedentViewer:
 
     def _enabled_sources(self):
         """有効な出典キーの集合。全てONなら None (絞り込み無しの高速経路)。"""
-        enabled = frozenset(k for k, v in self.source_filter_vars.items()
-                            if v.get())
-        return None if len(enabled) == len(self.source_filter_vars) else enabled
+        if all(v.get() for v in self.source_filter_vars.values()):
+            return None
+        return frozenset(key for keys, v in self.source_filter_vars.items()
+                         if v.get() for key in keys)
 
     def _on_filter_toggle(self) -> None:
         """出典チェック変更: 現在の局面をフィルタ条件付きで取り直す。

@@ -56,8 +56,9 @@ def main() -> None:
     parser.add_argument("db_path")
     parser.add_argument("--mirror", default=str(DEFAULT_MIRROR),
                         help=f"一時保存フォルダ (既定: {DEFAULT_MIRROR})")
-    parser.add_argument("--days", type=int, default=2,
-                        help="今日から遡って照合する日数 (既定: 2)")
+    parser.add_argument("--days", type=int, default=3,
+                        help="今日から遡って照合する日数 (既定: 3 = 1日1回の実行で、"
+                             "前回の時点で対局中だった対局まで照合し直せる日数)")
     parser.add_argument("--jitter", type=int, default=0, metavar="SEC",
                         help="開始前に 0〜SEC 秒のランダムな待ちを入れる (既定: 0)")
     parser.add_argument("--log", default=None, help="ログファイル")
