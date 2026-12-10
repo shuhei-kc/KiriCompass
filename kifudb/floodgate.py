@@ -8,8 +8,17 @@
   で判定する。0手不成立などで登録されず削除されたファイルも台帳の行が
   墓標として残るため、二度と取りに行かない。
 - 取り込み後の後始末: ok / duplicate / empty はファイル削除 (台帳行は保持)、
-  unfinished は保持して次サイクルでリモートが変わっていれば再取得、
-  error は調査のため保持する。
+  unfinished は保持して次サイクル以降に取り直す、error は調査のため保持する。
+- 未終局ファイルの取り直しは、その回に照合している日付 (既定は今日と昨日) の
+  棋譜だけ。If-Modified-Since は送らずに丸ごと取り、中身が手元と違うときだけ
+  書き換える。wdoor (nginx) が 304 を返すのは If-Modified-Since が
+  Last-Modified と秒まで一致したときだけなので、手元の更新時刻を送っても
+  「変わっていれば 200」にはならない — 取得した瞬間がたまたま Last-Modified
+  と同じ秒だと、その後に終局しても 304 が返り続けて取り直せず、それ以外は
+  変わっていなくても毎回 200 で丸ごと返る。日付で絞るのは、サーバー側で
+  止まって二度と終局しない対局を毎回取り直し続けないため。照合範囲の外に
+  取り残された未終局ファイルは、その日付まで含む日数で走査し直せば
+  (GUIの「再走査」、CLIの --days) 取り直される。
 """
 
 from __future__ import annotations
@@ -108,6 +117,10 @@ _SSL_CTX = _ssl_context()
 def http_get(url: str, since_mtime: float | None = None) -> bytes | None:
     """GET。since_mtime を渡すと If-Modified-Since 付き。304/404 は None。
 
+    update_once は since_mtime を使わない (wdoor が 304 を返すのは日時が
+    Last-Modified と完全に一致したときだけで、更新の有無の判定に使えないため。
+    モジュール冒頭の説明を参照)。
+
     UAの明示とTLSフォールバック (_ssl_context) 込みの共通ヘルパー。
     大会ダウンローダ (download_wcsc / download_denryusen) もこれを使う —
     外部ライブラリ (requests) に依存しないための一元化。"""
@@ -130,9 +143,9 @@ def _write_atomic(dest: Path, data: bytes) -> None:
     """一時ファイル経由で書いてからリネームする (原子的)。
 
     直接書くと、書き込み途中でプロセスが落ちたときに切断されたCSAが残り、
-    しかもローカルmtimeが新しいため If-Modified-Since が304を返し続けて
-    永久に修復されない。tmp経由なら中断してもdestは生まれず、次サイクルの
-    「ローカルに無い」判定で取り直される。"""
+    未終局として保持されたまま、照合する日付の範囲を外れると取り直されなく
+    なる。tmp経由なら中断してもdestは生まれず、次サイクルの「ローカルに無い」
+    判定で取り直される。"""
     tmp = dest.with_name(dest.name + ".tmp")
     tmp.write_bytes(data)
     tmp.replace(dest)
@@ -177,6 +190,7 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
 
     `days` は今日から遡る日数 (既定2 = 日付をまたいで終局する対局への保険)。
     `dates` を渡すと代わりにその日付リストを走査する (過去の抜け監査用)。
+    保持中の未終局ファイルを取り直すのも、この範囲の日付に始まった対局だけ。
     ネットワークエラーはその日をスキップして続行し、次サイクルで自然に
     回復する。DBへの書き込みは ingest_folder の1箇所のみ。
     """
@@ -228,7 +242,10 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
                 result.downloaded += 1
                 time.sleep(DOWNLOAD_SLEEP)
 
-        # --- 保持中の未終局ファイルをリモートと突き合わせて再取得 ---
+        # --- 保持中の未終局ファイルを取り直す (照合中の日付の対局だけ) ---
+        # If-Modified-Since は送らず、中身が手元と違うときだけ書き換える
+        # (理由はモジュール冒頭の説明)。範囲外のファイルには要求を出さない。
+        scan_days = {f"{day:%Y%m%d}" for day in dates}
         mirror_resolved = mirror.resolve()
         for (path,) in conn.execute(
                 "SELECT path FROM source_files WHERE status = 'unfinished'"):
@@ -236,18 +253,19 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
             if p.parent.resolve() != mirror_resolved or not p.is_file():
                 continue  # ミラー外 (元コーパス由来) は対象外
             m = _STEM_DATE_RE.search(p.stem)
-            if m is None:
-                continue
+            if m is None or m.group(1) not in scan_days:
+                continue  # 語幹の開始日 (= 日別ディレクトリ) が照合範囲の外
             try:
-                data = http_get(_day_url(m.group(1), p.name),
-                                 since_mtime=p.stat().st_mtime)
+                data = http_get(_day_url(m.group(1), p.name))
+                unchanged = data is not None and data == p.read_bytes()
             except (urllib.error.URLError, OSError) as exc:
                 say(f"再取得失敗 {p.name}: {exc}")
                 continue
-            if data is not None:
-                _write_atomic(p, data)  # mtime更新 → 台帳が自動的に再取り込み
-                result.refreshed += 1
-                time.sleep(DOWNLOAD_SLEEP)
+            time.sleep(DOWNLOAD_SLEEP)
+            if data is None or unchanged:
+                continue  # 書き換えない (更新時刻も変えない → 再取り込みも無い)
+            _write_atomic(p, data)  # mtime更新 → 台帳が自動的に再取り込み
+            result.refreshed += 1
 
         # クラッシュ等で台帳に載る前のファイルが残っていないか
         has_pending = any(
