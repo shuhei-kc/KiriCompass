@@ -9,6 +9,15 @@
   墓標として残るため、二度と取りに行かない。
 - 取り込み後の後始末: ok / duplicate / empty はファイル削除 (台帳行は保持)、
   unfinished は保持して次サイクル以降に取り直す、error は調査のため保持する。
+- ただし empty (指し手が無く、終局行も summary も無い棋譜) は、不成立と
+  確かめてから片付ける。一覧には対局中の棋譜も載るので、対局が始まった直後に
+  取ると、成立しなかった対局と同じ「ヘッダだけ」の棋譜になる。そこで墓標に
+  すると、終局したあとも二度と取りに行かない。見分けるのは、サーバーが棋譜を
+  閉じるときに書く '$END_TIME: の行 (_closed_by_server)。この行があれば不成立で
+  確定。無ければ未終局と同じく保持して取り直し、日付を控えに残す。止まった
+  棋譜の見切り (下の STALLED_AFTER_DAYS) と同じ条件で変わらないと確かめたら、
+  そこで不成立として片付ける (ファイルを消して台帳の行を墓標に残す)。
+  取り込みの判定 (ingest.py) は他の出典と共通なので変えず、ここで区別する。
 - 未終局ファイルの取り直しは、その回に照合している日付 (既定は今日と昨日。
   下の控えから足した日付も含む) の棋譜だけ。If-Modified-Since は送らずに
   丸ごと取り、中身が手元と違うときだけ
@@ -67,11 +76,21 @@ PENDING_KEEP_DAYS = 7
 # 未終局で残った棋譜を「止まっていて、もう変わらない」と見なせるようになるまでの
 # 日数。語幹の開始日 (JST) が今日 (JST) からこの日数以上前なら、対局の開始から
 # 24時間以上たっている (その日の 23:59 に始まった対局でも、翌々日の 0:00 には
-# 24時間を超える)。対局は1局1時間程度で終わるので、それよりずっと長い。
+# 24時間を超える)。1局の長さの上限は持ち時間と最大手数で決まる。持ち時間は
+# 対局名 (語幹の2つ目の部分) の末尾の2つの数字で、floodgate-300-10F なら
+# 持ち時間300秒・1手ごとに10秒の加算 (末尾の F が加算の印。F が無ければ
+# 2つ目の数字は秒読み)。最大手数は棋譜の 'Max_Moves: の行にある。300秒 + 10秒の
+# 加算で512手まで指すと、先後合わせて最長 (300 + 10×256)×2 秒 = 約95分。
+# 24時間はそれよりずっと長い。アーカイブには floodgate 以外の対局名の棋譜も
+# 載り、持ち時間は対局名ごとに決まるので、数字が違っても成り立つように余裕を
+# 大きく取ってある。
 STALLED_AFTER_DAYS = 2
 
 _CSA_HREF_RE = re.compile(r'href="([^"/]+\.csa)"')
 _STEM_DATE_RE = re.compile(r"(\d{8})\d{6}$")
+# サーバーが棋譜を閉じるときに書く行 (終局した対局にも、始まる前に成立せず
+# 閉じられた対局にも付く。対局中の棋譜には無い)。
+_END_TIME_RE = re.compile(rb"^'\$END_TIME:", re.MULTILINE)
 
 # 後始末の分類: ファイルを削除する台帳status (行は墓標として残す)
 _DELETE_STATUSES = ("ok", "duplicate", "empty")
@@ -107,9 +126,12 @@ class FloodgateUpdateResult(UpdateResult):
     failed: int = 0             # 取得・保存に失敗した棋譜の数
     pending_days: int = 0       # 取り切れず、次の回も照合する日付の数
     expired_days: int = 0       # 取り切れないまま、追うのをやめた日付の数
+    kept_empty: int = 0         # 指し手も閉じた印も無いので保持した棋譜の数
 
     def summary(self) -> str:
         parts = [super().summary()]
+        if self.kept_empty:
+            parts.append(f"指し手なし保持 {self.kept_empty}")
         if self.failed:
             parts.append(f"取得・保存の失敗 {self.failed}件")
         if self.pending_days:
@@ -213,6 +235,16 @@ def _stem_day(stem: str) -> "date | None":
         return None
 
 
+def _closed_by_server(path: Path) -> bool:
+    """棋譜に、サーバーが閉じた印 ('$END_TIME: の行) があるか。
+
+    読めないときは False (閉じたと確かめられないので、次の回にまた確かめる)。"""
+    try:
+        return _END_TIME_RE.search(path.read_bytes()) is not None
+    except OSError:
+        return False
+
+
 def _day_url(day_str: str, name: str) -> str:
     return (f"{BASE_URL}/{day_str[:4]}/{day_str[4:6]}/{day_str[6:8]}/"
             f"{urllib.parse.quote(name)}")
@@ -283,7 +315,8 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
     スキップした分の日付は控えに残り、次の回に照合し直す (PENDING_KEEP_DAYS
     日まで)。未終局で残った棋譜のために日付を控えに残すのは、対局が確実に
     終わっている時点 (語幹の開始日から STALLED_AFTER_DAYS 日以上) で取り直して、
-    中身が変わらないと確かめるまで。
+    中身が変わらないと確かめるまで。指し手がまだ無い棋譜 (台帳では empty) も、
+    サーバーが閉じた印が無い間は同じように保持して取り直す。
     DBへの書き込みは ingest_folder の1箇所のみ。
     """
     mirror = Path(mirror_dir)
@@ -376,17 +409,20 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
             # --- 保持中の未終局ファイルを取り直す (照合中の日付の対局だけ) ---
             # If-Modified-Since は送らず、中身が手元と違うときだけ書き換える
             # (理由はモジュール冒頭の説明)。範囲外のファイルには要求を出さない。
+            # 指し手がまだ無い棋譜 (empty) も、手元に残してある間は取り直す
+            # (片付けたものはファイルが無いので、下の is_file で外れる)。
             scan_days = {f"{day:%Y%m%d}" for day in scan}
             unchanged: set[str] = set()     # 取り直しても中身が同じだったもの
             mirror_resolved = mirror.resolve()
             for (path,) in conn.execute(
-                    "SELECT path FROM source_files WHERE status = 'unfinished'"):
+                    "SELECT path FROM source_files "
+                    "WHERE status IN ('unfinished', 'empty')"):
                 p = Path(path)
-                if p.parent.resolve() != mirror_resolved or not p.is_file():
-                    continue  # ミラー外 (元コーパス由来) は対象外
                 m = _STEM_DATE_RE.search(p.stem)
                 if m is None or m.group(1) not in scan_days:
                     continue  # 語幹の開始日 (= 日別ディレクトリ) が照合範囲の外
+                if p.parent.resolve() != mirror_resolved or not p.is_file():
+                    continue  # ミラー外 (元コーパス由来) は対象外
                 try:
                     data = http_get(_day_url(m.group(1), p.name))
                     same = data is not None and data == p.read_bytes()
@@ -422,6 +458,7 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
         scan_set = set(scan)
         open_days: set[date] = set()            # まだ追う棋譜が残っている日付
         stalled: dict[date, list[str]] = {}     # 止まっていると見なした棋譜
+        never_started: list[str] = []           # 指し手が無いまま変わらない棋譜
         conn = open_read_only(db_path)
         try:
             for f in sorted(mirror.glob("*.csa")):
@@ -429,7 +466,23 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
                     "SELECT status FROM source_files WHERE path = ?",
                     (str(f),)).fetchone()
                 status = row[0] if row else None
-                if status in _DELETE_STATUSES:
+                day = _stem_day(f.stem)
+                waiting = False
+                if status == "empty" and day is not None:
+                    # 指し手が無く、終局行も summary も無い棋譜。サーバーが
+                    # 閉じていれば不成立で確定 (下で消す)。閉じた印が無ければ、
+                    # 対局が始まった直後の書きかけかもしれない。
+                    # (語幹から日付を読めない棋譜は取り直せないので、待たない)
+                    if _closed_by_server(f):
+                        pass
+                    elif (f.name in unchanged
+                            and (today - day).days >= STALLED_AFTER_DAYS):
+                        # 対局が確実に終わっている時点で取り直しても同じ中身
+                        # = 始まらないまま止まっている。不成立として片付ける。
+                        never_started.append(f.name)
+                    else:
+                        waiting = True
+                if status in _DELETE_STATUSES and not waiting:
                     f.unlink()
                     result.deleted += 1
                     continue
@@ -438,8 +491,9 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
                     continue
                 if status == "unfinished":
                     result.kept_unfinished += 1
+                elif waiting:
+                    result.kept_empty += 1
                 # status None (未取り込み) は次サイクルに委ねて保持
-                day = _stem_day(f.stem)
                 if day not in scan_set:
                     continue    # 照合範囲の外の棋譜は追わない
                 if (status == "unfinished" and f.name in unchanged
@@ -455,6 +509,9 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
         finally:
             conn.close()
         clean = listed - open_days
+        if never_started:
+            say("指し手が無いまま変わらない棋譜を、不成立として片付けます: "
+                f"{', '.join(never_started)}")
         for day, names in sorted(stalled.items()):
             if day in pending_before and day in clean:
                 say(f"{day} の未終局の棋譜は、取り直しても変わらないので"
