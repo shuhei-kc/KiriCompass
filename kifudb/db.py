@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS games (
     game_id      INTEGER PRIMARY KEY,
     event        TEXT NOT NULL UNIQUE,
-    source       TEXT NOT NULL,            -- floodgate / wcsc / denryusen / other
+    source       TEXT NOT NULL,            -- floodgate / shogizone / wcsc / denryusen / other
     started_at   TEXT,                     -- ISO 8601, sortable
     black_name   TEXT NOT NULL,            -- from kifu content (N+)
     white_name   TEXT NOT NULL,            -- from kifu content (N-)

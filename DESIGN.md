@@ -26,7 +26,7 @@ SQLite 1ファイル。`PRAGMA journal_mode=WAL` で書き込み中も読み取�
 games (
     game_id      INTEGER PRIMARY KEY,
     event        TEXT UNIQUE,   -- 大会・サーバー上の対局ID (ファイル名語幹) = 重複排除キー
-    source       TEXT,          -- floodgate / wdoor / wcsc / denryusen / other
+    source       TEXT,          -- floodgate / wdoor / shogizone / wcsc / denryusen / other
     started_at   TEXT,          -- ISO 8601 ("2026-07-04 07:00:00")
     black_name   TEXT,          -- 棋譜内 N+ (ファイル名側の名前は event が保持)
     white_name   TEXT,          -- 棋譜内 N-
@@ -97,6 +97,7 @@ blake2b 8バイト。局面そのものは保存しない。誤ヒット期待�
 | 出典 | URL |
 |---|---|
 | floodgate / wdoor | `https://wdoor.c.u-tokyo.ac.jp/shogi/x/YYYY/MM/DD/{event}.html` |
+| ShogiZone | `https://shogizone.com/shogi/x/YYYY/MM/DD/{event}.html` (日付は日本時間の開始日) |
 | 電竜戦 | `https://denryu-sen.jp/denryusen/{大会ID}/dist/#/{event}/{手数}` |
 | WCSC26以降(25含む) | `http://live4.computer-shogi.org/wcsc{NN}/html/{event}.html` |
 | WCSC17〜24 | `http://live2.computer-shogi.org/wcsc{NN}/html/{event}.html` |
@@ -179,11 +180,34 @@ error 行だけを1回読み直す (判定が行単位なので、どのフォ�
 
 **出典判定は命名構造まで要求する。** 公開/プライベートの振り分けに使うため、
 接頭辞一致 (`^dr\d` 等) では私的なファイル名が公開DBへ紛れ込む余地がある。
-floodgate は `wdoor+…+開始時刻14桁`、WCSC/WCSO は `wcs[co]NN` + 区切り
+floodgate は `wdoor+…+開始時刻14桁`、ShogiZone は
+`shogizone+<対局条件>+<先手>+<後手>+開始時刻14桁` (`+` 区切りで5個以上)、WCSC/WCSO は `wcs[co]NN` + 区切り
 (例外: WCSC28決勝の `WCSC_F1_…`、公式棋譜集の
 `WCSC36-U7-nshogi-478shogi` 形式)、電竜戦は `<接頭辞>+…+開始時刻14桁` を
 要求する (詳細は ingest.py detect_source)。全1,080,482件の実eventで
 従来分類との一致を検証済み。
+
+**ShogiZone の取得はサーバーに負担をかけない形にする** (kifudb/shogizone.py)。
+ShogiZone は仮運営中のサーバーなので、floodgate と同じ流れ (照合 → 新規DL →
+`ingest_folder` → 後始末) のまま、アクセスを絞っている。
+- 日別の一覧は HTML ではなく JSON
+  (`/api/archive/day?date=YYYY-MM-DD&limit=100`、1ページ100件まで。
+  続きは `before=<next_cursor>`)。終局済み (`status == "finished"`) の棋譜だけを
+  取り、対局中のものは次の回に終局済みとして拾う。
+- 一覧の `record_url` は `/shogi/x/YYYY/MM/DD/<ファイル名>.csa` の相対パスで、
+  語幹が出典判定で `shogizone` になるものだけ受け付ける (一覧に書かれた先へ
+  取りに行き、ファイル名がそのまま保存名になるため)。取得した中身も `$EVENT` が
+  語幹と一致するときだけ保存する — メンテナンス中の案内ページなどを棋譜として
+  保存すると、0手不成立の墓標が残って二度と取りに行かなくなる。
+- ダウンロードとページ送りの間は1秒空ける。棋譜の応答には Last-Modified が
+  付かないので、未終局で残ったファイルは If-Modified-Since ではなく
+  「照合中の日付の一覧に載っている間だけ取り直し、中身が変わったときだけ
+  書き換える」で扱う。
+- 過去分は逐次更新で遡らず、年ごとのまとめ (7z) を展開してフォルダ取り込みする
+  (1回の取得で全部入る)。GUIの起動時チェックは1日1回まで・最大7日。
+  ShogiZone の棋譜が1局も無いDBでは起動時に取りに行かず、案内だけ出す
+  (floodgate は「今日から収集を始める」が、ShogiZone は本人の操作で始める —
+  関心の無い利用者の起動で数百局を自動取得しないため)。
 
 ## 実測 (このリポジトリの実データ)
 
@@ -224,12 +248,14 @@ KiriCompass/
     ingest.py       フォルダ走査→増分取り込み・出典判定・集計更新・ログ
     sfen_ingest.py  .sfen連続対局の取り込み・バッチ管理
     floodgate.py    floodgate日別アーカイブの逐次取り込み
+    shogizone.py    ShogiZone日別一覧 (JSON) からの逐次取り込み
     export.py       DBからのCSA棋譜復元
     query.py        sfen→候補手+前例、game_id→全記録 (URL生成含む)
     usi.py          USIダミーエンジン本体 (syncファイル書き出し)
   tools/
     build_db.py            DB作成・更新CLI
     update_floodgate.py    floodgate逐次更新CLI
+    update_shogizone.py    ShogiZone逐次更新CLI (過去分の --import-folder つき)
     download_wcsc.py       WCSC棋譜ダウンローダ
     download_denryusen.py  電竜戦棋譜ダウンローダ
     precedent_gui.py       前例ビューア (sfen検索 + 将棋盤GUI追従 + DB更新)

@@ -42,6 +42,7 @@ from kifudb.query import (DEFAULT_PAGE_SIZE as PAGE_SIZE,  # noqa: E402
                           compute_source_intervals, tournament_label)
 from kifudb.db import open_for_write, open_read_only, resolve_db_path  # noqa: E402
 from kifudb.floodgate import days_behind, update_once  # noqa: E402
+from kifudb import shogizone  # noqa: E402
 from kifudb.ingest import (KIFU_SUFFIXES, detect_source,  # noqa: E402
                            ingest_folder)
 from kifudb.query import extend_source_intervals  # noqa: E402
@@ -145,14 +146,16 @@ def setup_file_logging() -> None:
 # floodgate逐次更新の一時保存フォルダ (取り込み後に削除される。詳細は
 # kifudb/floodgate.py)。未終局・エラーのファイルだけが一時的に残る。
 FLOODGATE_MIRROR = Path(__file__).resolve().parent.parent / "data" / "floodgate"
+# ShogiZone逐次更新の一時保存フォルダ (扱いは同じ。詳細は kifudb/shogizone.py)。
+SHOGIZONE_MIRROR = Path(__file__).resolve().parent.parent / "data" / "shogizone"
 # .sfen 連続対局 (水匠定跡生成の出力) 専用DBの既定パス。実対局の前例DBとは分けて管理する
 # (統計の意味が異なる上、バッチ削除の誤爆半径を隔離するため)。
 DEFAULT_SFEN_DB = Path(__file__).resolve().parent.parent / "data" / "sfen.db"
 # 個人入手棋譜 (公開されていない csa/kif) の既定DB。誰でも入手できる公開棋譜
-# (floodgate/WCSC/電竜戦) は公開前例DBに集め、それ以外はこちらに自動振り分け
+# (floodgate/ShogiZone/WCSC/電竜戦) は公開前例DBに集め、それ以外はこちらに自動振り分け
 # する — 公開DBを配布しても私的な棋譜が混ざらないようにするため。
 DEFAULT_PRIVATE_DB = Path(__file__).resolve().parent.parent / "data" / "private.db"
-# 公開前例DB (floodgate更新・公開棋譜取り込みの対象) の既定パス。配布された
+# 公開前例DB (floodgate/ShogiZone更新・公開棋譜取り込みの対象) の既定パス。配布された
 # サンプルDBを使う場合は「DB更新...」の「参照...」で選び直す。無ければ確認の
 # 上で空のDBを新規作成する (_ensure_db) ので、CLIなしでゼロから始められる。
 DEFAULT_PUBLIC_DB = Path(__file__).resolve().parent.parent / "data" / "csa.db"
@@ -326,6 +329,9 @@ class PrecedentViewer:
         self._db_job_running: str | None = None
         self._db_job_progress = ""       # 実行中ジョブの進捗 (ステータス表示用)
         self._floodgate_queued = False   # floodgateジョブの重複投入防止
+        self._shogizone_queued = False   # ShogiZoneジョブの重複投入防止
+        # ShogiZoneを最後に確認した日 (起動時チェックは1日1回まで。設定に残す)
+        self._shogizone_last_check = ""
         # sfen混入ガードの結果キャッシュ: path -> (mtime_ns, has_sfen)。
         # 該当なしのDBでは判定がgames全走査になるため、毎回は走らせない。
         self._sfen_check_cache: dict[str, tuple[int, bool]] = {}
@@ -355,6 +361,7 @@ class PrecedentViewer:
         self.root.after(200, self._initial_sync_search)
         # 起動時の新規棋譜チェック (ウィンドウ表示を待ってから)
         self.root.after(1200, self._startup_floodgate_check)
+        self.root.after(1500, self._startup_shogizone_check)
 
     def _px(self, n: int) -> int:
         """設計時 (96dpi) のピクセル値を現在の表示スケールに換算する。"""
@@ -511,7 +518,8 @@ class PrecedentViewer:
         filter_row.pack(side=tk.TOP, fill=tk.X, padx=4, pady=(2, 0))
         ttk.Label(filter_row, text="出典:").pack(side=tk.LEFT)
         self.source_filter_vars: dict[str, tk.BooleanVar] = {}
-        for key, label in (("floodgate", "floodgate"), ("wcsc", "WCSC"),
+        for key, label in (("floodgate", "floodgate"),
+                           ("shogizone", "ShogiZone"), ("wcsc", "WCSC"),
                            ("denryusen", "電竜戦 (TSEC以外)"),
                            ("denryusen_tsec", "電竜戦 (TSEC)"),
                            ("other", "その他")):
@@ -786,17 +794,19 @@ class PrecedentViewer:
         if event is not None:
             event.wait(timeout=15.0)
 
-    # -- DB更新 (フォルダ取り込み / floodgate逐次更新) ---------------------
+    # -- DB更新 (フォルダ取り込み / floodgate・ShogiZone逐次更新) -----------
 
     def _db_worker(self) -> None:
         """書き込みジョブを直列実行するワーカー (デーモンスレッド)。
 
-        フォルダ取り込みと floodgate 更新はすべてこのキューを通るので、
+        フォルダ取り込みと floodgate・ShogiZone 更新はすべてこのキューを通るので、
         DBへ同時に書くジョブは存在しない。検索 (読み取り) とはWALで共存。"""
         while True:
             kind, fn = self._db_jobs.get()
             if kind == "floodgate":
                 self._floodgate_queued = False
+            elif kind == "ShogiZone":
+                self._shogizone_queued = False
             self._db_job_running = kind
             self._db_job_progress = ""
             self.root.after(0, self._set_update_status)
@@ -966,8 +976,9 @@ class PrecedentViewer:
                 "エラー", message, parent=self._dialog_parent()))
         return False
 
-    def _floodgate_target_db(self, quiet: bool = False) -> str | None:
-        """floodgate更新の対象DB (固定設定)。無効なら通知して None。
+    def _floodgate_target_db(self, quiet: bool = False,
+                             tag: str = "floodgate") -> str | None:
+        """floodgate/ShogiZone更新の対象DB (固定設定)。無効なら通知して None。
 
         手動操作 (quiet=False) でDBファイルが無ければ新規作成を提案する。
         起動時チェック等 (quiet=True) はダイアログを出せないため
@@ -976,7 +987,7 @@ class PrecedentViewer:
         if not db_path:
             message = "公開前例DBが未指定です"
             if quiet:
-                self._ulog(f"[floodgate] {message} のためスキップ")
+                self._ulog(f"[{tag}] {message} のためスキップ")
             else:
                 messagebox.showerror(
                     "エラー", f"{message}。DB更新ウィンドウで指定してください。",
@@ -984,7 +995,7 @@ class PrecedentViewer:
             return None
         if not Path(db_path).is_file():
             if quiet:
-                self._ulog(f"[floodgate] 公開前例DBが存在しません"
+                self._ulog(f"[{tag}] 公開前例DBが存在しません"
                            f" ({db_path}) のためスキップ")
                 return None
             if not self._ensure_db(db_path, "公開前例DB"):
@@ -1014,10 +1025,35 @@ class PrecedentViewer:
 
         self._db_jobs.put(("floodgate", job))
 
+    def _enqueue_shogizone(self, label: str, days: int = 2,
+                           quiet: bool = False) -> None:
+        if self._shogizone_queued:
+            self._ulog(f"[ShogiZone] 既にジョブが待機中のためスキップ ({label})")
+            return
+        db_path = self._floodgate_target_db(quiet=quiet, tag="ShogiZone")
+        if db_path is None:
+            return
+        self._shogizone_queued = True
+
+        def job():
+            if not self._sfen_guard(db_path, "公開前例DB", quiet=quiet):
+                return
+            self._ulog(f"[ShogiZone] 更新開始 ({label}, 過去{days}日分を照合)")
+            # 手動の更新も含めて「今日は確認した」と記録する (起動時は1日1回まで)
+            self._shogizone_last_check = f"{datetime.now():%Y-%m-%d}"
+            self.root.after(0, self._save_config)
+            result = shogizone.update_once(
+                db_path, SHOGIZONE_MIRROR, days=days,
+                log_line=lambda m: self._ulog(f"[ShogiZone] {m}"))
+            self._after_db_update(
+                db_path, changed=bool(result.ingest and result.ingest.added))
+
+        self._db_jobs.put(("ShogiZone", job))
+
     def _enqueue_folder_ingest(self) -> None:
         """フォルダ内の棋譜を公開/プライベートに自動振り分けて取り込む。
 
-        振り分けはファイル名 (stem) の出典判定: wdoor/WCSC/電竜戦と判定できる
+        振り分けはファイル名 (stem) の出典判定: wdoor/ShogiZone/WCSC/電竜戦と判定できる
         ものは公開前例DBへ、それ以外はプライベートDBへ。公開DBを配布しても
         私的な棋譜が混ざらないようにするための既定動作。"""
         public_db = self._floodgate_target_db()  # パス検証 (sfen混入はジョブ側)
@@ -1148,6 +1184,49 @@ class PrecedentViewer:
 
         threading.Thread(target=decide, daemon=True).start()
 
+    def _startup_shogizone_check(self) -> None:
+        """起動時のShogiZone確認。仮運営中のサーバーなので1日1回までにする。
+
+        その日すでに確認していれば (手動の更新も含む) 何もしない。遡るのは
+        floodgateと同じく最大 STARTUP_CHECK_MAX_DAYS 日。それより空いていたら
+        取りに行かず、年ごとのまとめ (7z) をフォルダ取り込みするよう案内する
+        (1回の取得で全部入り、サーバーの負担が小さい)。
+        ShogiZone棋譜が1局も無いDBでも取りに行かず、案内だけ出す (1日1回) —
+        取り込みは本人の操作 (フォルダ取り込みか「今すぐ更新」) で始める。
+        floodgateと違い、関心の無い利用者の起動で数百局を自動取得しないため。"""
+        if not self.startup_check_var.get():
+            return
+        if self._shogizone_last_check == f"{datetime.now():%Y-%m-%d}":
+            return
+        db_path = self._floodgate_target_db(quiet=True, tag="ShogiZone")
+        if db_path is None:
+            return
+
+        def decide():  # MAX(started_at) の走査があるためワーカーで
+            gap = shogizone.days_behind(db_path)
+            if gap is None:
+                self._ulog("[ShogiZone] 公開前例DBにShogiZoneの棋譜がありません。"
+                           "起動時には取得しません。取り込むには "
+                           "https://shogizone.com/ の年別まとめ (7z) を展開して"
+                           "「DB更新...」のフォルダ取り込みで入れるか、"
+                           "ShogiZone の「今すぐ更新」(直近2日分) を使ってください")
+                # 案内も1日1回まで
+                self._shogizone_last_check = f"{datetime.now():%Y-%m-%d}"
+                self.root.after(0, self._save_config)
+                return
+            elif gap + 1 > STARTUP_CHECK_MAX_DAYS:
+                self._ulog(f"[ShogiZone] 最終取り込みから{gap}日空いています。"
+                           "起動時チェックの対象外のため、"
+                           "https://shogizone.com/ の年別まとめ (7z) を展開し、"
+                           "「DB更新...」のフォルダ取り込みで追いついてください")
+                return
+            else:
+                days = max(gap + 1, 2)  # +1=日付跨ぎの余裕
+            self.root.after(0, lambda: self._enqueue_shogizone(
+                "起動時", days=days, quiet=True))
+
+        threading.Thread(target=decide, daemon=True).start()
+
     def _on_startup_check_toggle(self) -> None:
         self._save_config()
 
@@ -1221,7 +1300,7 @@ class PrecedentViewer:
             return
         win = tk.Toplevel(self.root)
         win.title("DB更新")
-        win.geometry(f"{self._px(700)}x{self._px(880)}")
+        win.geometry(f"{self._px(700)}x{self._px(960)}")
         self._update_win = win
 
         db_frame = ttk.LabelFrame(win, text="取り込み先", padding=8)
@@ -1248,7 +1327,8 @@ class PrecedentViewer:
         db_row("プライベートDB:", self.private_db_var, "プライベートDBを選択")
         db_row(".sfen DB:", self.sfen_db_var, ".sfen 専用DBを選択")
         ttk.Label(db_frame, foreground="gray", wraplength=self._px(630), justify=tk.LEFT,
-                  text="公開前例DB = 誰でも入手できる棋譜 (floodgate/WCSC/電竜戦)。"
+                  text="公開前例DB = 誰でも入手できる棋譜 "
+                       "(floodgate/ShogiZone/WCSC/電竜戦)。"
                        "配布・共有できる状態を保つため、個人入手の棋譜は"
                        "プライベートDBへ、.sfen連続対局は .sfen DBへ入り、"
                        "互いに混ざらない。").pack(anchor=tk.W, pady=(4, 0))
@@ -1259,7 +1339,7 @@ class PrecedentViewer:
                    command=self._enqueue_folder_ingest).pack(anchor=tk.W)
         ttk.Label(folder_frame,
                   text="フォルダ内の棋譜 (サブフォルダ含む) を増分登録します。"
-                       "ファイル名から wdoor/WCSC/電竜戦 と判定できるものは"
+                       "ファイル名から wdoor/ShogiZone/WCSC/電竜戦 と判定できるものは"
                        "公開前例DBへ、それ以外はプライベートDBへ。再実行しても安全です。",
                   foreground="gray", wraplength=self._px(630), justify=tk.LEFT).pack(
             anchor=tk.W, pady=(4, 0))
@@ -1289,6 +1369,21 @@ class PrecedentViewer:
         ttk.Label(fg_frame,
                   text="取り込み済み・不成立のファイルは削除されます。未終局は保持して"
                        "次回再確認、解析エラーのファイルは data/floodgate/ に残ります。",
+                  foreground="gray", wraplength=self._px(620), justify=tk.LEFT).pack(
+            anchor=tk.W, pady=(6, 0))
+
+        sz_frame = ttk.LabelFrame(win, text="ShogiZone 更新 (公開前例DBへ)",
+                                  padding=8)
+        sz_frame.pack(fill=tk.X, padx=8, pady=4)
+        ttk.Button(sz_frame, text="今すぐ更新",
+                   command=lambda: self._enqueue_shogizone("手動")).pack(
+            anchor=tk.W)
+        ttk.Label(sz_frame,
+                  text="起動時の確認 (上のチェック) は、ShogiZone では1日1回まで・"
+                       f"最大{STARTUP_CHECK_MAX_DAYS}日。ShogiZoneの棋譜がまだ無いDBでは"
+                       "起動時には取得しません。過去の棋譜は "
+                       "https://shogizone.com/ の年別まとめ (7z) を展開して、"
+                       "上の「フォルダ取り込み」で入れてください。",
                   foreground="gray", wraplength=self._px(620), justify=tk.LEFT).pack(
             anchor=tk.W, pady=(6, 0))
 
@@ -2105,6 +2200,8 @@ class PrecedentViewer:
         self.fg_db_var.set(config.get("floodgate_db_path")
                            or config.get("db_path")
                            or str(DEFAULT_PUBLIC_DB))
+        self._shogizone_last_check = str(
+            config.get("shogizone_last_check") or "")
         if config.get("private_db_path"):
             self.private_db_var.set(config["private_db_path"])
         if config.get("sfen_db_path"):
@@ -2121,6 +2218,7 @@ class PrecedentViewer:
                 "floodgate_startup_check": self.startup_check_var.get(),
                 "sync_follow": self.sync_var.get(),
                 "floodgate_db_path": norm_db_path(self.fg_db_var.get()),
+                "shogizone_last_check": self._shogizone_last_check,
                 "private_db_path": norm_db_path(self.private_db_var.get()),
                 "sfen_db_path": norm_db_path(self.sfen_db_var.get())},
                 ensure_ascii=False), encoding="utf-8")
