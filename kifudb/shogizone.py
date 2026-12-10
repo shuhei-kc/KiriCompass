@@ -12,6 +12,9 @@
 - 棋譜の応答には Last-Modified / ETag が付かないので If-Modified-Since は
   使えない。未終局で残ったファイルは、照合中の日付の一覧に載っている間だけ
   取り直し、中身が変わっていたときだけ書き換える。
+- 通信の失敗 (一覧・棋譜の取得。HTTP のエラー応答も含む) が
+  MAX_CONSECUTIVE_FAILURES 回続いたら、その回の残りの取得をやめる。それまでに
+  取れた分は取り込んで後始末する。
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import re
 import time
 import urllib.error
 import urllib.parse
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -38,6 +42,8 @@ DAY_API_URL = BASE_URL + "/api/archive/day"
 PAGE_LIMIT = 100            # サーバー側の上限 (500 を頼んでも 100 件)
 MAX_PAGES = 50              # 1日ぶんのページ送りの上限 (次ページの指定が進まないときの保険)
 DOWNLOAD_SLEEP = 1.0        # 連続アクセス間の小休止 (floodgate の 0.2 秒より長く)
+MAX_CONSECUTIVE_FAILURES = 3    # 失敗がこの回数続いたら、その回の取得を打ち切る
+MAX_NAME_BYTES = 200        # 保存するファイル名の長さの上限 (UTF-8 のバイト数)
 
 # record_url は「/shogi/x/YYYY/MM/DD/<ファイル名>.csa」の相対パスだけ受け付ける
 # (一覧に書かれた先へそのまま取りに行くので、他ホストや別の場所を指すものは捨てる)。
@@ -61,6 +67,8 @@ def record_name(record_url) -> str | None:
     name = urllib.parse.unquote(m.group(1))
     if _BAD_NAME_RE.search(name) or not name.endswith(".csa"):
         return None
+    if len(name.encode("utf-8", errors="replace")) > MAX_NAME_BYTES:
+        return None     # 長すぎる名前は保存できないことがある
     if detect_source(name[:-4]) != "shogizone":
         return None
     return name
@@ -150,21 +158,59 @@ def days_behind(db_path: str | Path) -> int | None:
     return max((datetime.now(JST).date() - last).days, 0)
 
 
+def catch_up_days(gap: "int | None", max_days: int) -> "tuple[int, bool]":
+    """前回からの空き (days_behind) から、照合する日数を決める。
+
+    戻り値は (日数, 上限で切ったか)。日数は「空いた日数 + 2」— 前回の時点で
+    対局中だった対局は一覧に載っていても取らないので、次の回にその開始日まで
+    照合し直す必要がある。前回の時点でDBの最新対局の開始日を L とすると、
+    そのとき対局中だった対局は L 以降に始まっているか、日付をまたいで L の
+    前日に始まっている。今日から数えて L の前日までが「空いた日数 + 2」日。
+    ShogiZone棋譜が無いDB (gap が None) は今日と昨日の2日。"""
+    if gap is None:
+        return min(2, max_days), False
+    days = gap + 2
+    return (max_days, True) if days > max_days else (days, False)
+
+
+@dataclass
+class ShogizoneUpdateResult(UpdateResult):
+    days_listed: int = 0        # 一覧を取得できた日数
+    failed: int = 0             # 取得・保存に失敗した棋譜の数
+    aborted: bool = False       # 失敗が続いたため、残りの取得を打ち切った
+
+    @property
+    def checked(self) -> bool:
+        """この回で照合ができたと言えるか (一覧が1日分でも取れ、打ち切っていない)。"""
+        return self.days_listed > 0 and not self.aborted
+
+    def summary(self) -> str:
+        parts = [super().summary()]
+        if self.failed:
+            parts.append(f"取得・保存の失敗 {self.failed}件")
+        if self.aborted:
+            parts.append("失敗が続いたため打ち切り")
+        return " / ".join(parts)
+
+
 def update_once(db_path: str | Path, mirror_dir: str | Path,
-                days: int = 2, log_line=None,
-                dates: "list[date] | None" = None) -> UpdateResult:
+                days: int = 3, log_line=None,
+                dates: "list[date] | None" = None) -> ShogizoneUpdateResult:
     """1サイクル実行: 一覧の照合 → 新規DL → 取り込み → 後始末。
 
-    `days` は今日 (JST) から遡る日数 (既定2 = 日付をまたいで終局する対局への
-    保険)。`dates` を渡すと代わりにその日付リストを走査する。
-    ネットワークや JSON のエラーはその日をスキップして続行し、次サイクルで
-    自然に回復する。DBへの書き込みは ingest_folder の1箇所のみ。
+    `days` は今日 (JST) から遡る日数。既定3 = 1日1回の実行で、前回の時点で
+    対局中だった対局 (前回の日かその前日に始まっている) まで照合し直せる日数
+    (catch_up_days を参照)。`dates` を渡すと代わりにその日付リストを走査する。
+    ネットワークや JSON のエラーはその日・その棋譜をスキップして続行し、
+    次サイクルで自然に回復する。失敗が MAX_CONSECUTIVE_FAILURES 回続いたら
+    残りの取得をやめ (result.aborted)、それまでに取れた分を取り込む。
+    DBへの書き込みは ingest_folder の1箇所のみ。
     """
     mirror = Path(mirror_dir)
     mirror.mkdir(parents=True, exist_ok=True)
     for stale in mirror.glob("*.tmp"):  # 中断された書き込みの残骸を掃除
         stale.unlink(missing_ok=True)
-    result = UpdateResult()
+    result = ShogizoneUpdateResult()
 
     def say(message: str) -> None:
         log.info(message)
@@ -172,21 +218,42 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
             log_line(message)
 
     if dates is None:
+        # 古い日付から順に照合する: 途中で打ち切っても、DBの最新対局
+        # (次の回の照合範囲を決める基準) より古い側に取り残しができない。
         today = datetime.now(JST).date()
-        dates = [today - timedelta(days=i) for i in range(days)]
+        dates = [today - timedelta(days=i) for i in reversed(range(days))]
 
     # --- 新規ファイルの検出とダウンロード (判定は読み取り接続) ---
     conn = open_read_only(db_path)
     try:
         rechecked: set[str] = set()     # この回に取り直しを試みた未終局ファイル
+        failures = 0                    # 続いている失敗の数 (成功で 0 に戻る)
+
+        def failed_again() -> bool:
+            """失敗を1つ数える。打ち切るなら True。"""
+            nonlocal failures
+            failures += 1
+            if failures < MAX_CONSECUTIVE_FAILURES:
+                return False
+            result.aborted = True
+            say(f"失敗が{failures}回続いたため、この回の残りの取得を打ち切ります")
+            return True
+
         for day in dates:
+            if result.aborted:
+                break
             try:
                 record_urls = list_day(day, log_line=log_line)
             except (*_NETWORK_ERRORS, ValueError) as exc:
                 result.index_errors += 1
                 say(f"{day} の一覧取得に失敗: {exc}")
+                failed_again()
                 continue
+            failures = 0
+            result.days_listed += 1
             for record_url in record_urls:
+                if result.aborted:
+                    break
                 name = record_name(record_url)
                 if name is None:
                     continue
@@ -212,22 +279,37 @@ def update_once(db_path: str | Path, mirror_dir: str | Path,
                 try:
                     data = http_get(_record_download_url(record_url))
                 except _NETWORK_ERRORS as exc:
+                    result.failed += 1
                     say(f"ダウンロード失敗 {name}: {exc}")
                     time.sleep(DOWNLOAD_SLEEP)
+                    failed_again()
                     continue
                 time.sleep(DOWNLOAD_SLEEP)
                 if data is None:
+                    failures = 0    # 応答はあった
+                    say(f"一覧にあるが棋譜が無い (404): {name}")
                     continue
                 if not _looks_like_record(data, stem):
+                    result.failed += 1
                     say(f"棋譜として読めない応答のため保存しません: {name}")
+                    failed_again()
                     continue
-                if refresh:
-                    if data != dest.read_bytes():
-                        _write_atomic(dest, data)  # 台帳が自動的に再取り込み
-                        result.refreshed += 1
-                else:
-                    _write_atomic(dest, data)
-                    result.downloaded += 1
+                try:
+                    if refresh:
+                        if data != dest.read_bytes():
+                            _write_atomic(dest, data)  # 台帳が自動的に再取り込み
+                            result.refreshed += 1
+                    else:
+                        _write_atomic(dest, data)
+                        result.downloaded += 1
+                except OSError as exc:
+                    # 保存できない棋譜1つで回全体を止めない。続くようなら
+                    # (ディスクが一杯など) 取得を重ねても無駄なので打ち切る。
+                    result.failed += 1
+                    say(f"保存失敗 {name}: {exc}")
+                    failed_again()
+                    continue
+                failures = 0
 
         # クラッシュ等で台帳に載る前のファイルが残っていないか
         has_pending = any(

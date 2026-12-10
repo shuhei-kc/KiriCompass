@@ -156,6 +156,27 @@ class SourceTests(unittest.TestCase):
             self.assertIsNone(shogizone.record_name(bad), bad)
 
 
+    def test_record_name_rejects_names_over_200_bytes(self) -> None:
+        def url_for(black: str) -> str:
+            return record_url(stem_of(black, "beta", "20261201120000"))
+
+        base = len((stem_of("", "beta", "20261201120000") + ".csa").encode())
+        fits = "a" * (200 - base)
+        self.assertEqual(len(shogizone.record_name(url_for(fits)).encode()), 200)
+        self.assertIsNone(shogizone.record_name(url_for(fits + "a")))
+        # 文字数でなく UTF-8 のバイト数で数える
+        wide = "将" * ((200 - base) // 3 + 1)
+        self.assertLess(len(stem_of(wide, "beta", "20261201120000")) + 4, 200)
+        self.assertIsNone(shogizone.record_name(url_for(wide)))
+
+    def test_catch_up_days(self) -> None:
+        # 空いた日数 + 2 (前回の時点で対局中だった対局の開始日まで戻る)
+        for gap, expected in ((0, (2, False)), (1, (3, False)),
+                              (5, (7, False)), (6, (7, True)),
+                              (30, (7, True)), (None, (2, False))):
+            self.assertEqual(shogizone.catch_up_days(gap, 7), expected, gap)
+
+
 class IngestTests(unittest.TestCase):
     def test_parse_and_ingest(self) -> None:
         stem = stem_of("alpha", "beta", "20261201120000")
@@ -388,6 +409,159 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((result.downloaded, result.refreshed), (0, 1))
         self.assertEqual(self.events(), [stem])
         self.assertEqual(list(self.mirror.glob("*.csa")), [])
+
+    def run_logged(self, *days: str):
+        lines: list[str] = []
+        result = shogizone.update_once(
+            self.db, self.mirror, log_line=lines.append,
+            dates=[date.fromisoformat(d) for d in days])
+        return result, lines
+
+    def many_games(self, count: int, day: str = "20261201") -> list[str]:
+        stems = [stem_of("alpha", f"p{i:02d}", f"{day}{10 + i:02d}0000")
+                 for i in range(count)]
+        for stem in stems:
+            self.add_record(stem)
+        self.server.add_day(f"{day[:4]}-{day[4:6]}-{day[6:]}",
+                            [[game(s) for s in stems]])
+        return stems
+
+    def http_error(self, code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("https://shogizone.com/x", code,
+                                      "error", None, None)
+
+    def test_normal_run_counts_as_checked(self) -> None:
+        stems = self.many_games(2)
+        result, _lines = self.run_logged("2026-12-01", "2026-11-30")
+        self.assertEqual((result.downloaded, result.failed), (2, 0))
+        self.assertEqual((result.days_listed, result.aborted), (2, False))
+        self.assertTrue(result.checked)
+        self.assertNotIn("打ち切り", result.summary())
+        self.assertEqual(self.events(), sorted(stems))
+
+    def test_three_download_failures_in_a_row_stop_the_run(self) -> None:
+        stems = self.many_games(8)
+        # 1局目は取れる。2〜4局目が続けて失敗 (503・429・通信エラー)
+        self.server.records[record_url(stems[1])] = self.http_error(503)
+        self.server.records[record_url(stems[2])] = self.http_error(429)
+        self.server.records[record_url(stems[3])] = urllib.error.URLError("x")
+        self.server.add_day("2026-12-02", [[game(stems[0])]])
+
+        result, lines = self.run_logged("2026-12-01", "2026-12-02")
+        self.assertTrue(result.aborted)
+        self.assertFalse(result.checked)
+        self.assertEqual((result.downloaded, result.failed), (1, 3))
+        self.assertIn("打ち切り", result.summary())
+        self.assertTrue(any("打ち切" in line for line in lines))
+        # 打ち切ったあとは、残りの棋譜にも次の日の一覧にも行かない
+        self.assertEqual(self.server.record_requests(),
+                         [record_url(s) for s in stems[:4]])
+        self.assertEqual(
+            len([u for u in self.server.requests if "/api/" in u]), 1)
+        # それまでに取れた分は取り込んで片付ける
+        self.assertEqual(result.ingest.added, 1)
+        self.assertEqual(self.events(), [stems[0]])
+        self.assertEqual(list(self.mirror.glob("*")), [])
+
+        # 直れば次の回に残りを取る
+        for stem in stems[1:4]:
+            self.add_record(stem)
+        result, _lines = self.run_logged("2026-12-01")
+        self.assertEqual((result.downloaded, result.aborted), (7, False))
+        self.assertTrue(result.checked)
+        self.assertEqual(self.events(), sorted(stems))
+
+    def test_failures_that_are_not_consecutive_do_not_stop_the_run(self) -> None:
+        stems = self.many_games(7)
+        for i in (0, 1, 3, 4, 6):
+            self.server.records[record_url(stems[i])] = self.http_error(503)
+        self.server.records[record_url(stems[4])] = b"<html>busy</html>"
+
+        result, _lines = self.run_logged("2026-12-01")
+        self.assertFalse(result.aborted)
+        self.assertTrue(result.checked)
+        self.assertEqual((result.downloaded, result.failed), (2, 5))
+        self.assertEqual(len(self.server.record_requests()), 7)
+        self.assertEqual(self.events(), sorted([stems[2], stems[5]]))
+
+    def test_three_list_failures_in_a_row_stop_the_run(self) -> None:
+        good = stem_of("alpha", "beta", "20261204120000")
+        self.add_record(good)
+        self.server.pages[("2026-12-01", None)] = self.http_error(503)
+        self.server.pages[("2026-12-02", None)] = b"<html>maintenance</html>"
+        self.server.pages[("2026-12-03", None)] = self.http_error(429)
+        self.server.add_day("2026-12-04", [[game(good)]])
+
+        result, lines = self.run_logged("2026-12-01", "2026-12-02",
+                                        "2026-12-03", "2026-12-04")
+        self.assertTrue(result.aborted)
+        self.assertFalse(result.checked)
+        self.assertEqual((result.index_errors, result.days_listed), (3, 0))
+        self.assertEqual(len(self.server.requests), 3)     # 4日目には行かない
+        self.assertTrue(any("打ち切" in line for line in lines))
+        self.assertEqual(self.events(), [])
+
+    def test_all_lists_failing_is_not_checked(self) -> None:
+        self.server.pages[("2026-12-01", None)] = self.http_error(503)
+        self.server.pages[("2026-12-02", None)] = urllib.error.URLError("x")
+        result, _lines = self.run_logged("2026-12-01", "2026-12-02")
+        self.assertEqual((result.index_errors, result.days_listed), (2, 0))
+        self.assertFalse(result.aborted)
+        self.assertFalse(result.checked)    # 一覧が1日分も取れていない
+
+        # 1日分でも取れれば確認済み
+        self.server.add_day("2026-12-02", [[]])
+        result, _lines = self.run_logged("2026-12-01", "2026-12-02")
+        self.assertEqual((result.index_errors, result.days_listed), (1, 1))
+        self.assertTrue(result.checked)
+
+    def test_save_error_is_counted_and_does_not_stop_the_run(self) -> None:
+        stems = self.many_games(3)
+        real_write = shogizone._write_atomic
+
+        def flaky_write(dest, data):
+            if dest.name == f"{stems[1]}.csa":
+                raise PermissionError(13, "Permission denied", str(dest))
+            real_write(dest, data)
+
+        with mock.patch.object(shogizone, "_write_atomic", flaky_write):
+            result, lines = self.run_logged("2026-12-01")
+        self.assertEqual((result.downloaded, result.failed), (2, 1))
+        self.assertFalse(result.aborted)
+        self.assertTrue(any("保存失敗" in line and stems[1] in line
+                            for line in lines))
+        self.assertEqual(self.events(), sorted([stems[0], stems[2]]))
+
+        # 保存の失敗が続くときは、取得を重ねずに打ち切る
+        more = self.many_games(6, day="20261202")
+
+        def broken_write(dest, data):
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(shogizone, "_write_atomic", broken_write):
+            result, _lines = self.run_logged("2026-12-02")
+        self.assertTrue(result.aborted)
+        self.assertEqual((result.downloaded, result.failed), (0, 3))
+        self.assertEqual(self.server.record_requests()[-3:],
+                         [record_url(s) for s in more[:3]])
+
+    def test_listed_record_missing_on_server_is_logged(self) -> None:
+        stems = self.many_games(2)
+        del self.server.records[record_url(stems[0])]      # 404 (None が返る)
+        result, lines = self.run_logged("2026-12-01")
+        self.assertEqual((result.downloaded, result.failed), (1, 0))
+        self.assertFalse(result.aborted)
+        self.assertEqual(
+            len([ln for ln in lines if "404" in ln and stems[0] in ln]), 1)
+        self.assertEqual(self.events(), [stems[1]])
+        self.assertEqual(list(self.mirror.glob("*")), [])
+
+    def test_days_are_scanned_oldest_first(self) -> None:
+        shogizone.update_once(self.db, self.mirror, days=3)
+        listed = [urllib.parse.parse_qs(urllib.parse.urlsplit(u).query)["date"][0]
+                  for u in self.server.requests]
+        self.assertEqual(len(listed), 3)
+        self.assertEqual(listed, sorted(listed))
 
     def test_days_behind(self) -> None:
         self.assertIsNone(shogizone.days_behind(self.db))

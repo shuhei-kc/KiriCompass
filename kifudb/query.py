@@ -311,16 +311,22 @@ class PrecedentReader:
                 self._intervals_max_gid = max_gid
 
     def _source_condition(self, sources: "set[str]") -> str:
-        """有効出典の集合を pg.game_id の区間条件 (SQL断片) に変換する。"""
-        intervals = self._source_intervals()
-        known = [(s, lo, hi) for s, lo, hi in intervals if s in KNOWN_SOURCES]
-        terms = [f"pg.game_id BETWEEN {lo} AND {hi}"
-                 for s, lo, hi in known if s in sources]
-        if "other" in sources:
-            not_known = [f"pg.game_id NOT BETWEEN {lo} AND {hi}"
-                         for _s, lo, hi in known]
-            terms.append("(" + " AND ".join(not_known) + ")"
-                         if not_known else "1")
+        """有効出典の集合を pg.game_id の区間条件 (SQL断片) に変換する。
+
+        通す対局は「既知の出典の島に入っていて、その出典が選ばれている」か
+        「どの既知の島にも入っておらず、"other" が選ばれている」もの。
+        島を game_id 順に並べ、選ばれている区間 (島と、島の間の「その他」の
+        区間) が隣り合っていればつないでから BETWEEN にする — 逐次更新で
+        出典が日ごとに入れ替わって島が増えても、まとめて選ばれている出典の
+        島は1つの区間になり、項はほとんど増えない。
+
+        それでも項が MAX_SOURCE_TERMS を超えるときは、games 側の source 列で
+        絞る条件 (_source_join_condition) に切り替える。項を OR でつないだ式は
+        項の数だけ深くなり、SQLite は深さ1000を超える式を
+        "Expression tree is too large" で拒否するため。"""
+        terms = _source_range_terms(self._source_intervals(), sources)
+        if len(terms) > MAX_SOURCE_TERMS:
+            return _source_join_condition(sources)
         return "AND (" + (" OR ".join(terms) if terms else "0") + ")"
 
     def close(self) -> None:
@@ -453,7 +459,8 @@ class PrecedentReader:
         `sources`: None で全出典。集合を渡すと出典で絞り込む。絞り込みは
         出典→game_id 連続区間の表 (_source_intervals) を介して position_games
         の主キー列だけで判定するので、結合なしの索引走査のまま — 絞り込んでも
-        速度はほぼ変わらない。rank は「現在の絞り込み条件での」新しい順の
+        速度はほぼ変わらない (区間が多すぎる組み合わせだけは games 側の
+        条件に切り替わり、遅くなる。_source_condition を参照)。rank は「現在の絞り込み条件での」新しい順の
         通し番号 (絞り込み無しなら全体順位)。`start_rank` は続き取得時に
         前ページ最終行の rank を渡す。
 
@@ -479,26 +486,7 @@ class PrecedentReader:
                     condition += self._source_condition(sources)
                 except sqlite3.OperationalError:
                     # window関数の無い古いSQLite: 結合側で絞る (走査は遅くなる)
-                    tsec = _TSEC_SQL.replace("event", "g.event")
-                    parts = []
-                    names = ",".join(f"'{s}'" for s in sources
-                                     if s in ("floodgate", "wcsc",
-                                              "shogizone"))
-                    if names:
-                        parts.append(f"g.source IN ({names})")
-                    has_dr = "denryusen" in sources
-                    has_tsec = "denryusen_tsec" in sources
-                    if has_dr and has_tsec:
-                        parts.append("g.source = 'denryusen'")
-                    elif has_dr:
-                        parts.append(f"(g.source = 'denryusen' AND NOT {tsec})")
-                    elif has_tsec:
-                        parts.append(f"(g.source = 'denryusen' AND {tsec})")
-                    if "other" in sources:
-                        parts.append("g.source NOT IN "
-                                     "('floodgate','wcsc','denryusen',"
-                                     "'shogizone')")
-                    condition += "AND (" + (" OR ".join(parts) or "0") + ")"
+                    condition += _source_join_condition(sources)
             rows = self.conn.execute(
                 "SELECT g.game_id, g.event, g.source, g.started_at, "
                 "       g.black_name, g.white_name, pg.next_move, "
@@ -599,6 +587,79 @@ def _name_query_condition(query: str) -> "tuple[str, list[str]]":
                 params += [like(term), like(term)]
         group_sqls.append("(" + " AND ".join(parts) + ")")
     return "AND (" + " OR ".join(group_sqls) + ") ", params
+
+
+# 出典の絞り込みを game_id の区間条件で書くときの項数の上限。超えたら
+# games 側の source 列で絞る (_source_join_condition)。SQLite の式の深さの
+# 上限 (既定1000) に対して十分な余裕を取る。
+MAX_SOURCE_TERMS = 200
+
+
+def _source_range_terms(intervals, sources: "set[str]") -> "list[str]":
+    """島表と有効出典から、pg.game_id の区間条件の項 (OR でつなぐ) を作る。
+
+    game_id の全域を「既知の出典の島」と「それ以外の区間」(島の間・前後。
+    その他の出典の対局はここに入る) に分け、前者は出典が sources にあれば、
+    後者は "other" が sources にあれば選ばれているとする。選ばれている区間が
+    隣り合っていれば1つにつなぐ。"""
+    known = sorted((lo, hi, s) for s, lo, hi in intervals
+                   if s in KNOWN_SOURCES)
+    other = "other" in sources
+    # (下端, 上端, 選ばれているか)。None は「そちら側に限りが無い」。
+    segments: "list[tuple[int | None, int | None, bool]]" = []
+    next_lo = None                  # 次の「それ以外の区間」の下端
+    for lo, hi, src in known:
+        if next_lo is None or next_lo < lo:
+            segments.append((next_lo, lo - 1, other))
+        segments.append((lo, hi, src in sources))
+        next_lo = hi + 1
+    segments.append((next_lo, None, other))
+
+    terms = []
+    run_lo, run_open = None, False  # つないでいる途中の選ばれた区間
+    for lo, hi, selected in segments + [(None, None, False)]:
+        if selected:
+            if not run_open:
+                run_lo, run_open = lo, True
+            run_hi = hi
+            continue
+        if run_open:
+            if run_lo is None and run_hi is None:
+                terms.append("1")
+            elif run_lo is None:
+                terms.append(f"pg.game_id <= {run_hi}")
+            elif run_hi is None:
+                terms.append(f"pg.game_id >= {run_lo}")
+            else:
+                terms.append(f"pg.game_id BETWEEN {run_lo} AND {run_hi}")
+            run_open = False
+    return terms
+
+
+def _source_join_condition(sources: "set[str]") -> str:
+    """有効出典の集合を games 側 (g.source / g.event) の条件に変換する。
+
+    島表を使えないとき (window関数の無い古いSQLite) と、区間条件の項が
+    多すぎるとき (MAX_SOURCE_TERMS) の代替。通す対局は区間条件と同じだが、
+    走査中に games を見るので遅くなる。"""
+    tsec = _TSEC_SQL.replace("event", "g.event")
+    parts = []
+    names = ",".join(f"'{s}'" for s in sorted(sources)
+                     if s in ("floodgate", "wcsc", "shogizone"))
+    if names:
+        parts.append(f"g.source IN ({names})")
+    has_dr = "denryusen" in sources
+    has_tsec = "denryusen_tsec" in sources
+    if has_dr and has_tsec:
+        parts.append("g.source = 'denryusen'")
+    elif has_dr:
+        parts.append(f"(g.source = 'denryusen' AND NOT {tsec})")
+    elif has_tsec:
+        parts.append(f"(g.source = 'denryusen' AND {tsec})")
+    if "other" in sources:
+        parts.append("g.source NOT IN "
+                     "('floodgate','wcsc','denryusen','shogizone')")
+    return "AND (" + (" OR ".join(parts) or "0") + ")"
 
 
 def compute_source_intervals(db_path: str | Path, progress=None,
