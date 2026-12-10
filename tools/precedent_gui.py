@@ -39,6 +39,7 @@ from kifudb.export import game_to_csa, safe_filename  # noqa: E402
 from kifudb.ki2 import format_pv_ki2, move16_to_ki2  # noqa: E402
 from kifudb.query import (DEFAULT_PAGE_SIZE as PAGE_SIZE,  # noqa: E402
                           PrecedentReader, REASON_JA,
+                          SOURCE_INTERVALS_FORMAT,
                           compute_source_intervals, tournament_label)
 from kifudb.db import open_for_write, open_read_only, resolve_db_path  # noqa: E402
 from kifudb.floodgate import days_behind, update_once  # noqa: E402
@@ -165,9 +166,9 @@ DEFAULT_PUBLIC_DB = Path(__file__).resolve().parent.parent / "data" / "csa.db"
 # 操作に応えて取りに行く」道具に留めるための方針)。
 STARTUP_CHECK_MAX_DAYS = 7
 # 出典の絞り込みの枠: (出典キーの組, 表示名)。floodgate と ShogiZone は
-# どちらも日々の逐次更新で入るので1つの枠にまとめる — 別々に選べると、
-# 出典が日ごとに入れ替わるぶん絞り込みの区間条件が細切れになる
-# (kifudb/query.py _source_condition)。出典キー自体は query.py のまま。
+# どちらも日々の逐次更新で入り、島表の上では1つの出典として数えている
+# (kifudb/query.py MERGED_ISLAND_SOURCES) ので、1つの枠にまとめる — 片方
+# だけを選ぶ絞り込みは島表を使えず遅くなる。出典キー自体は query.py のまま。
 SOURCE_FILTER_GROUPS = (
     (("floodgate", "shogizone"), "floodgate / ShogiZone"),
     (("wcsc",), "WCSC"),
@@ -178,9 +179,11 @@ SOURCE_FILTER_GROUPS = (
 # 島表 (出典→game_id区間) の永続キャッシュ。DBが変わらない限り起動時の
 # 再計算 (gamesテーブル全走査) を丸ごと省ける。
 INTERVALS_CACHE_PATH = RUNTIME_DIR / "source_intervals.json"
-# キャッシュ形式版。島の分類規則が変わったら上げる (旧キャッシュを無効化して
-# 再計算させる)。v2 = 電竜戦TSECの細分を導入。
-INTERVALS_CACHE_VERSION = 2
+# キャッシュ形式版 = 島表の形式の版 (kifudb/query.py)。島の分類規則が変わると
+# 上がり、版が無い・違うキャッシュは捨てて再計算する (古い分類の島表を
+# 渡すと絞り込みの結果がずれるため)。メモリ上の島表 (_interval_cache) は
+# このキャッシュか、今のコードの計算・差分更新からしか入らない。
+INTERVALS_CACHE_VERSION = SOURCE_INTERVALS_FORMAT
 
 
 def norm_db_path(raw: str) -> str:

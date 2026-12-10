@@ -36,6 +36,27 @@ def classified_source(source: str, event: str) -> str:
         return "denryusen_tsec"
     return source
 
+
+# 島表 (出典→game_id 連続区間) の上で1つの出典として数える出典キーの組と、
+# その島のキー。逐次更新で交互に入る出典を別々に数えると、更新のたびに島が
+# 分かれて表が際限なく伸び、絞り込みのたびに全部をたどることになる。まとめて
+# 数えれば、島が分かれるのは他の出典 (大会の棋譜など) を取り込んだときだけ。
+# 島表だけの話で、DBの source 列・出典キー (KNOWN_SOURCES) は別々のまま。
+MERGED_ISLAND_SOURCES = ("floodgate", "shogizone")
+MERGED_ISLAND_KEY = "floodgate+shogizone"
+# 島表の形式の版。島の分類が変わったら上げる (保存してある古い島表を捨てて
+# 作り直させる)。2 = 電竜戦TSECの細分、3 = MERGED_ISLAND_KEY の導入。
+SOURCE_INTERVALS_FORMAT = 3
+
+
+def island_source(source: str, event: str) -> str:
+    """島表の上での出典キー (classified_source + MERGED_ISLAND_KEY) を返す。
+
+    SQL側 (_ISLAND_SRC_SQL) と同じ分類であること。"""
+    if source in MERGED_ISLAND_SOURCES:
+        return MERGED_ISLAND_KEY
+    return classified_source(source, event)
+
 REASON_JA = {
     "toryo": "投了", "time_up": "時間切れ", "illegal_move": "反則負け",
     "illegal_action": "反則行為", "sennichite": "千日手",
@@ -61,6 +82,11 @@ _TSEC_SQL = ("(lower(event) GLOB 'dr[0-9]tsec*' "
              "OR lower(event) GLOB 'dr[0-9][0-9]tsec*')")
 _CLASSIFIED_SRC_SQL = (f"CASE WHEN source='denryusen' AND {_TSEC_SQL} "
                        "THEN 'denryusen_tsec' ELSE source END")
+# 島表用の分類式 (island_source と同じ分類)
+_ISLAND_SRC_SQL = (
+    "CASE WHEN source IN ("
+    + ",".join(f"'{s}'" for s in MERGED_ISLAND_SOURCES)
+    + f") THEN '{MERGED_ISLAND_KEY}' ELSE {_CLASSIFIED_SRC_SQL} END")
 
 # 電竜戦: event接頭辞 → ビューアURLの大会ID (フォルダ)。
 # 接頭辞は不規則で規則化できないもの (獅子王戦・後援大会・実験対局や、
@@ -285,7 +311,10 @@ class PrecedentReader:
         取り込みは出典ごとにまとめて走るため、game_id は出典ごとの連続区間に
         まとまる (島の数は取り込みバッチ数程度)。この区間表を使うと出典の
         絞り込みを position_games の主キー列 (game_id) だけで判定でき、
-        games への結合なしの索引走査になる。"""
+        games への結合なしの索引走査になる。
+        島の出典キーは island_source の分類 (MERGED_ISLAND_SOURCES は1つの
+        キー MERGED_ISLAND_KEY にまとまる)。compute_source_intervals /
+        extend_source_intervals と同じ形式。"""
         with self._lock:
             max_gid = self.conn.execute(
                 "SELECT MAX(game_id) FROM games").fetchone()[0]
@@ -294,7 +323,7 @@ class PrecedentReader:
                     "SELECT src, MIN(game_id), MAX(game_id) FROM "
                     "(SELECT src, game_id, game_id - ROW_NUMBER() OVER "
                     " (PARTITION BY src ORDER BY game_id) AS grp FROM "
-                    f" (SELECT {_CLASSIFIED_SRC_SQL} AS src, game_id "
+                    f" (SELECT {_ISLAND_SRC_SQL} AS src, game_id "
                     "   FROM games)) "
                     "GROUP BY src, grp").fetchall()
                 self._intervals_max_gid = max_gid
@@ -304,7 +333,9 @@ class PrecedentReader:
         """事前計算した島表を渡してキャッシュを温める。
 
         compute_source_intervals() をバックグラウンドスレッドで走らせ、
-        結果をここに渡すと、最初の出典絞り込みで数秒待たずに済む。"""
+        結果をここに渡すと、最初の出典絞り込みで数秒待たずに済む。
+        渡す表は今の形式 (SOURCE_INTERVALS_FORMAT) のものであること —
+        保存しておいた表を渡すときは、保存時の版を確かめてから渡す。"""
         with self._lock:
             if max_gid is not None:
                 self._intervals = intervals
@@ -316,14 +347,20 @@ class PrecedentReader:
         通す対局は「既知の出典の島に入っていて、その出典が選ばれている」か
         「どの既知の島にも入っておらず、"other" が選ばれている」もの。
         島を game_id 順に並べ、選ばれている区間 (島と、島の間の「その他」の
-        区間) が隣り合っていればつないでから BETWEEN にする — 逐次更新で
-        出典が日ごとに入れ替わって島が増えても、まとめて選ばれている出典の
-        島は1つの区間になり、項はほとんど増えない。
+        区間) が隣り合っていればつないでから BETWEEN にする。
 
-        それでも項が MAX_SOURCE_TERMS を超えるときは、games 側の source 列で
-        絞る条件 (_source_join_condition) に切り替える。項を OR でつないだ式は
-        項の数だけ深くなり、SQLite は深さ1000を超える式を
-        "Expression tree is too large" で拒否するため。"""
+        島表は MERGED_ISLAND_SOURCES (floodgate と shogizone) を1つの出典と
+        して数えているので、その片方だけが選ばれているときは島表では
+        区別できない。その場合は games 側の source 列で絞る条件
+        (_source_join_condition) を返す (結果は同じで、走査は遅くなる)。
+        両方選ばれている・どちらも選ばれていないときは区間条件で書ける。
+
+        項が MAX_SOURCE_TERMS を超えるときも games 側の条件に切り替える。
+        項を OR でつないだ式は項の数だけ深くなり、SQLite は深さ1000を超える
+        式を "Expression tree is too large" で拒否するため。"""
+        merged = sum(1 for s in MERGED_ISLAND_SOURCES if s in sources)
+        if 0 < merged < len(MERGED_ISLAND_SOURCES):
+            return _source_join_condition(sources)
         terms = _source_range_terms(self._source_intervals(), sources)
         if len(terms) > MAX_SOURCE_TERMS:
             return _source_join_condition(sources)
@@ -601,9 +638,17 @@ def _source_range_terms(intervals, sources: "set[str]") -> "list[str]":
     game_id の全域を「既知の出典の島」と「それ以外の区間」(島の間・前後。
     その他の出典の対局はここに入る) に分け、前者は出典が sources にあれば、
     後者は "other" が sources にあれば選ばれているとする。選ばれている区間が
-    隣り合っていれば1つにつなぐ。"""
+    隣り合っていれば1つにつなぐ。
+
+    MERGED_ISLAND_KEY の島は既知の出典の島で、MERGED_ISLAND_SOURCES が全部
+    sources にあるときに選ばれているとする。片方だけが sources にある場合は
+    島表では表せないので、呼び出し側 (_source_condition) がここへ来る前に
+    games 側の条件へ回す。"""
+    selected_keys = set(sources)
+    if all(s in sources for s in MERGED_ISLAND_SOURCES):
+        selected_keys.add(MERGED_ISLAND_KEY)
     known = sorted((lo, hi, s) for s, lo, hi in intervals
-                   if s in KNOWN_SOURCES)
+                   if s in KNOWN_SOURCES or s == MERGED_ISLAND_KEY)
     other = "other" in sources
     # (下端, 上端, 選ばれているか)。None は「そちら側に限りが無い」。
     segments: "list[tuple[int | None, int | None, bool]]" = []
@@ -611,7 +656,7 @@ def _source_range_terms(intervals, sources: "set[str]") -> "list[str]":
     for lo, hi, src in known:
         if next_lo is None or next_lo < lo:
             segments.append((next_lo, lo - 1, other))
-        segments.append((lo, hi, src in sources))
+        segments.append((lo, hi, src in selected_keys))
         next_lo = hi + 1
     segments.append((next_lo, None, other))
 
@@ -639,8 +684,9 @@ def _source_range_terms(intervals, sources: "set[str]") -> "list[str]":
 def _source_join_condition(sources: "set[str]") -> str:
     """有効出典の集合を games 側 (g.source / g.event) の条件に変換する。
 
-    島表を使えないとき (window関数の無い古いSQLite) と、区間条件の項が
-    多すぎるとき (MAX_SOURCE_TERMS) の代替。通す対局は区間条件と同じだが、
+    島表を使えないとき (window関数の無い古いSQLite)、島表で区別できない
+    組み合わせ (MERGED_ISLAND_SOURCES の片方だけ)、区間条件の項が多すぎる
+    とき (MAX_SOURCE_TERMS) の代替。通す対局は区間条件と同じだが、
     走査中に games を見るので遅くなる。"""
     tsec = _TSEC_SQL.replace("event", "g.event")
     parts = []
@@ -667,7 +713,8 @@ def compute_source_intervals(db_path: str | Path, progress=None,
     """出典→game_id 連続区間 (島) を専用接続で計算する (バックグラウンド用)。
 
     戻り値: (intervals, max_gid, count)。PrecedentReader.set_source_intervals
-    に渡してキャッシュを温める。読み取り専用の別接続で走るため、進行中も
+    に渡してキャッシュを温める。島の出典キーは island_source の分類
+    (PrecedentReader._source_intervals と同じ形式)。読み取り専用の別接続で走るため、進行中も
     検索など他の処理をブロックしない (WALの読み取り同士は競合しない)。
     progress(done, total) を渡すとバッチごとに呼ばれる (total は概算)。
     count (総対局数) は max_gid と合わせてキャッシュ有効性の検証キーになる。
@@ -688,7 +735,7 @@ def compute_source_intervals(db_path: str | Path, progress=None,
             if not rows:
                 break
             for gid, raw_src, event in rows:
-                src = classified_source(raw_src, event)
+                src = island_source(raw_src, event)
                 if src == run_src and gid == run_hi + 1:
                     run_hi = gid
                 else:
@@ -713,7 +760,8 @@ def extend_source_intervals(db_path: str | Path, intervals,
 
     逐次更新のたびに compute_source_intervals の全走査をやり直さないための
     補助。intervals は game_id 昇順で並んでいること (compute_source_intervals
-    と本関数の出力はこれを満たす)。戻り値 (new_intervals, new_max_gid, added)。
+    と本関数の出力はこれを満たす)。今の形式 (SOURCE_INTERVALS_FORMAT) の表を
+    渡すこと — 追加分は island_source の分類でマージする。戻り値 (new_intervals, new_max_gid, added)。
     """
     conn = open_read_only(db_path)
     try:
@@ -726,7 +774,7 @@ def extend_source_intervals(db_path: str | Path, intervals,
     if not rows:
         return intervals, since_gid, 0
     for gid, raw_src, event in rows:
-        src = classified_source(raw_src, event)
+        src = island_source(raw_src, event)
         if intervals and intervals[-1][0] == src and intervals[-1][2] == gid - 1:
             intervals[-1] = (src, intervals[-1][1], gid)
         else:
