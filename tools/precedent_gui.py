@@ -1235,7 +1235,9 @@ class PrecedentViewer:
 
         取り込み済みの棋譜は台帳で判定され再ダウンロードされないが、
         日数ぶんの日別インデックス照合と、抜けがあった場合のダウンロードが
-        発生する。wdoorへの気軽な大量アクセスを防ぐため15日以上は確認する。"""
+        発生する。wdoorへの気軽な大量アクセスを防ぐため15日以上は確認する。
+        保持中の未終局ファイルも、開始日がこの日数の範囲に入るものは取り直す
+        (通常の更新の範囲を外れて取り残された分の回復を兼ねる)。"""
         days = max(self._rescan_days_var.get(), 1)
         if days >= 15 and not messagebox.askyesno(
                 "確認",
@@ -1367,8 +1369,10 @@ class PrecedentViewer:
                    command=self._rescan_floodgate).pack(side=tk.LEFT,
                                                         padx=(4, 0))
         ttk.Label(fg_frame,
-                  text="取り込み済み・不成立のファイルは削除されます。未終局は保持して"
-                       "次回再確認、解析エラーのファイルは data/floodgate/ に残ります。",
+                  text="取り込み済み・不成立のファイルは削除されます。未終局は保持して、"
+                       "照合する日付の範囲にある間は毎回取り直します (範囲を外れた分は、"
+                       "その日付まで含めた再走査で取り直せます)。"
+                       "解析エラーのファイルは data/floodgate/ に残ります。",
                   foreground="gray", wraplength=self._px(620), justify=tk.LEFT).pack(
             anchor=tk.W, pady=(6, 0))
 
