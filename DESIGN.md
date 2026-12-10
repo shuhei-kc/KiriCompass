@@ -204,17 +204,32 @@ floodgate は `wdoor+…+開始時刻14桁`、ShogiZone は
 取り込みは出典ごとにまとまって走るので、game_id は出典ごとの連続区間 (島) に
 なる。この島表を使うと、前例一覧の出典の絞り込みを position_games の主キー列
 (game_id) の BETWEEN だけで書け、games への結合なしの索引走査のままになる。
-逐次更新が2系統 (floodgate と ShogiZone) あると、出典が日ごとに入れ替わって
-島が1日に2つずつ増える。項を島の数だけ OR でつなぐと式がその分だけ深くなり、
-SQLite は深さ1000を超える式を拒否するので、次のようにしている。
-- 島を game_id 順に並べ、選ばれている区間 (選ばれた出典の島と、「その他」を
-  選んだときの島以外の区間) が隣り合っていればつないでから項にする。
-- GUIの絞り込みの枠は floodgate と ShogiZone を1つにまとめる (出典キーは
-  別々のまま、枠を選ぶと両方を選んだことになる)。交互に並ぶ2つの出典を
-  一緒に選ぶので、つないだ区間はほとんど増えない。
-- それでも項が上限 (`MAX_SOURCE_TERMS` = 200) を超える組み合わせ (片方だけを
-  キーで指定した場合など) は、games 側の source 列で絞る条件に切り替える
-  (window関数の無い古いSQLite向けの代替と同じもの。結果は同じで、遅くなる)。
+逐次更新が2系統 (floodgate と ShogiZone) あると、出典が更新のたびに入れ替わる。
+別々の出典として数えると、更新のたびに島が分かれて島表が際限なく伸び
+(絞り込みのたびに表を全部たどるので、どの出典を選んでも遅くなる)、項を島の
+数だけ OR でつなぐと式もその分だけ深くなる (SQLite は深さ1000を超える式を
+拒否する)。そこで次のようにしている。
+- 島表を作る段階で、floodgate と ShogiZone を1つの出典として数える
+  (`MERGED_ISLAND_SOURCES` → 島のキー `MERGED_ISLAND_KEY`。分類は
+  `island_source` / `_ISLAND_SRC_SQL`)。島が分かれるのは、他の出典 (大会の
+  棋譜など) を取り込んだときだけになる。DBの source 列と出典キー
+  (`KNOWN_SOURCES`) は別々のままで、DBは変えない — 既に入っている対局にも効く。
+  島表を作る3か所 (`PrecedentReader._source_intervals`、
+  `compute_source_intervals`、`extend_source_intervals`) は同じ分類を使う。
+- 条件を作るときは、島を game_id 順に並べ、選ばれている区間 (選ばれた出典の
+  島と、「その他」を選んだときの島以外の区間) が隣り合っていればつないでから
+  項にする。まとめた島は、floodgate と ShogiZone の両方が選ばれているときに
+  選ばれているとする。
+- 片方だけの指定 (`{"floodgate"}` など) は島表では区別できないので、games 側の
+  source 列で絞る条件に切り替える (window関数の無い古いSQLite向けの代替と
+  同じもの。結果は同じで、遅くなる)。GUIの絞り込みの枠は floodgate と
+  ShogiZone を1つにまとめてあり (枠を選ぶと両方を選んだことになる)、GUIからは
+  この経路に入らない。
+- 項が上限 (`MAX_SOURCE_TERMS` = 200) を超える組み合わせも、同じく games 側の
+  条件に切り替える。
+- 島表の形式には版がある (`SOURCE_INTERVALS_FORMAT`。分類が変わったら上げる)。
+  GUIが保存する島表 (`runtime/source_intervals.json`) は版を持ち、版が無い・
+  違うものは捨てて作り直す。
 
 **ShogiZone の取得** (kifudb/shogizone.py)。floodgate と同じ流れ (照合 →
 新規DL → `ingest_folder` → 後始末) で、次の点が違う。
