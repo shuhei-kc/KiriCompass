@@ -169,6 +169,8 @@ STARTUP_CHECK_MAX_DAYS = 7
 # どちらも日々の逐次更新で入り、島表の上では1つの出典として数えている
 # (kifudb/query.py MERGED_ISLAND_SOURCES) ので、1つの枠にまとめる — 片方
 # だけを選ぶ絞り込みは島表を使えず遅くなる。出典キー自体は query.py のまま。
+# この2つを別々の枠に分けないのは、決めたうえでのこと (理由と、しないことは
+# DESIGN.md「出典の絞り込みは game_id の区間条件で行う」)。
 SOURCE_FILTER_GROUPS = (
     (("floodgate", "shogizone"), "floodgate / ShogiZone"),
     (("wcsc",), "WCSC"),

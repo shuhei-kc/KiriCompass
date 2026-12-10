@@ -42,6 +42,12 @@ def classified_source(source: str, event: str) -> str:
 # 分かれて表が際限なく伸び、絞り込みのたびに全部をたどることになる。まとめて
 # 数えれば、島が分かれるのは他の出典 (大会の棋譜など) を取り込んだときだけ。
 # 島表だけの話で、DBの source 列・出典キー (KNOWN_SOURCES) は別々のまま。
+#
+# floodgate と ShogiZone を出典の絞り込みで分けないのは、決めたうえでのこと
+# (2026-12-10。分けて見たい実用上の需要がそこまで無い + 分けると更新の仕方に
+# よっては島が肥大化する)。この組から外す・「floodgate だけ」の枠や API の
+# 引数を足す前に、DESIGN.md「出典の絞り込みは game_id の区間条件で行う」を
+# 読むこと。
 MERGED_ISLAND_SOURCES = ("floodgate", "shogizone")
 MERGED_ISLAND_KEY = "floodgate+shogizone"
 # 島表の形式の版。島の分類が変わったら上げる (保存してある古い島表を捨てて

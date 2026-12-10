@@ -257,8 +257,12 @@ class UpdateTests(unittest.TestCase):
         self.db = self.root / "test.db"
         self.mirror = self.root / "mirror"
         self.server = FakeServer()
+        # 偽の「今日」。run_update / run_logged が、照合するいちばん新しい日に
+        # 合わせる (本番でも、照合するいちばん新しい日が今日)。
+        self.today = date(2026, 12, 31)
         for target, value in (("http_get", self.server),
-                              ("DOWNLOAD_SLEEP", 0)):
+                              ("DOWNLOAD_SLEEP", 0),
+                              ("_today", lambda: self.today)):
             patcher = mock.patch.object(shogizone, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -269,9 +273,9 @@ class UpdateTests(unittest.TestCase):
             stem, **kwargs).encode("utf-8")
 
     def run_update(self, *days: str):
-        return shogizone.update_once(
-            self.db, self.mirror,
-            dates=[date.fromisoformat(d) for d in days])
+        dates = [date.fromisoformat(d) for d in days]
+        self.today = max(dates)
+        return shogizone.update_once(self.db, self.mirror, dates=dates)
 
     def events(self) -> list[str]:
         conn = open_read_only(self.db)
@@ -280,6 +284,20 @@ class UpdateTests(unittest.TestCase):
                 "SELECT event FROM games WHERE source='shogizone'"))
         finally:
             conn.close()
+
+    def leftovers(self) -> list[str]:
+        """一時保存フォルダに残ったファイル (取り切れなかった日付の控えは除く)。"""
+        return sorted(f.name for f in self.mirror.glob("*")
+                      if f.name != shogizone.PENDING_FILE)
+
+    def pending(self) -> list[str]:
+        """控えに残っている日付 (次の回も照合する日付)。"""
+        return sorted(str(d) for d in shogizone.load_pending_days(self.mirror))
+
+    def listed_days(self) -> list[str]:
+        """一覧を取りに行った日付 (要求した順)。"""
+        return [urllib.parse.parse_qs(urllib.parse.urlsplit(u).query)["date"][0]
+                for u in self.server.requests if "/api/" in u]
 
     def test_pages_status_and_record_url_checks(self) -> None:
         first = stem_of("alpha", "beta", "20261201230000")
@@ -311,6 +329,10 @@ class UpdateTests(unittest.TestCase):
         # 取り込んだファイルは残さない
         self.assertEqual(list(self.mirror.glob("*.csa")), [])
         self.assertEqual(result.deleted, 2)
+        # 対局中の対局があった日付は控えに残る
+        self.assertEqual((self.pending(), result.pending_days),
+                         (["2026-12-01"], 1))
+        self.assertIn("次の回も照合する日付 1日分", result.summary())
 
         # 対局中だった1局が終局すれば、次の回はその1局だけ取る
         self.server.requests.clear()
@@ -320,6 +342,8 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(result.downloaded, 1)
         self.assertEqual(self.server.record_requests(), [record_url(playing)])
         self.assertEqual(self.events(), sorted([first, second, playing]))
+        self.assertEqual((self.pending(), result.pending_days), ([], 0))
+        self.assertNotIn("次の回も照合", result.summary())
 
     def test_ingested_games_and_tombstones_are_not_fetched_again(self) -> None:
         known = stem_of("alpha", "beta", "20261201120000")
@@ -373,7 +397,8 @@ class UpdateTests(unittest.TestCase):
         result = self.run_update("2026-12-01")
         self.assertEqual(result.downloaded, 1)
         self.assertEqual(self.events(), [good])
-        self.assertEqual(list(self.mirror.glob("*")), [])
+        self.assertEqual(self.leftovers(), [])
+        self.assertEqual(self.pending(), ["2026-12-01"])
 
         # 棋譜でない応答は保存も墓標もしないので、直れば次の回に取れる
         self.add_record(down)
@@ -381,6 +406,7 @@ class UpdateTests(unittest.TestCase):
         result = self.run_update("2026-12-01")
         self.assertEqual(result.downloaded, 2)
         self.assertEqual(self.events(), sorted([down, page, good]))
+        self.assertEqual(self.pending(), [])
 
     def test_unfinished_file_is_fetched_again_while_listed(self) -> None:
         stem = stem_of("alpha", "beta", "20261201120000")
@@ -398,23 +424,190 @@ class UpdateTests(unittest.TestCase):
         self.assertIsNone(result.ingest)
         self.assertEqual(result.kept_unfinished, 1)
 
-        # 一覧に載っていない日の照合では取りに行かない
+        # 未終局のまま残った日付は控えに入り、照合範囲の外になっても取り直す
+        self.assertEqual(self.pending(), ["2026-12-01"])
         self.server.requests.clear()
         result = self.run_update("2026-12-02")
-        self.assertEqual(self.server.record_requests(), [])
-        self.assertEqual(result.kept_unfinished, 1)
+        self.assertEqual(self.listed_days(), ["2026-12-01", "2026-12-02"])
+        self.assertEqual(self.server.record_requests(), [record_url(stem)])
+        self.assertEqual((result.refreshed, result.kept_unfinished), (0, 1))
+        self.assertEqual(self.pending(), ["2026-12-01"])
 
         self.add_record(stem)
-        result = self.run_update("2026-12-01")
+        result = self.run_update("2026-12-03")
         self.assertEqual((result.downloaded, result.refreshed), (0, 1))
         self.assertEqual(self.events(), [stem])
         self.assertEqual(list(self.mirror.glob("*.csa")), [])
+        self.assertEqual(self.pending(), [])
+
+    def test_stalled_unfinished_file_is_dropped_after_a_late_refetch(
+            self) -> None:
+        stem = stem_of("alpha", "beta", "20261201120000")
+        self.add_record(stem, finished=False)   # いつまでも終局行が付かない
+        self.server.add_day("2026-12-01", [[game(stem)]])
+        self.run_update("2026-12-01")
+        self.assertEqual(self.pending(), ["2026-12-01"])
+
+        # 翌日: 取り直しても同じだが、対局からまだ24時間たっていないかも
+        # しれない (23:59 開始なら 0:00 の照合は1分後)。追い続ける
+        self.server.requests.clear()
+        result, lines = self.run_logged("2026-12-02")
+        self.assertEqual(self.server.record_requests(), [record_url(stem)])
+        self.assertEqual([ln for ln in lines if "追うのをやめます" in ln], [])
+        self.assertEqual(self.pending(), ["2026-12-01"])
+
+        # 翌々日: 対局は確実に終わっている。取り直しても同じなら止まった棋譜
+        self.server.requests.clear()
+        result, lines = self.run_logged("2026-12-03")
+        self.assertEqual(self.listed_days(), ["2026-12-01", "2026-12-03"])
+        self.assertEqual(self.server.record_requests(), [record_url(stem)])
+        self.assertEqual((result.refreshed, result.kept_unfinished), (0, 1))
+        given_up = [ln for ln in lines if "追うのをやめます" in ln]
+        self.assertEqual(len(given_up), 1)
+        self.assertIn("2026-12-01", given_up[0])
+        self.assertIn(f"{stem}.csa", given_up[0])
+        self.assertEqual((result.pending_days, self.pending()), (0, []))
+
+        # それ以降は要求を出さない。ファイルは残る (未終局保持として数える)
+        self.server.requests.clear()
+        result, lines = self.run_logged("2026-12-04")
+        self.assertEqual(self.listed_days(), ["2026-12-04"])
+        self.assertEqual(self.server.record_requests(), [])
+        self.assertEqual(result.kept_unfinished, 1)
+        self.assertEqual([ln for ln in lines if "やめます" in ln], [])
+        self.assertEqual(self.leftovers(), [f"{stem}.csa"])
+
+    def test_unfinished_file_is_refetched_however_late_the_next_run_is(
+            self) -> None:
+        # 書きかけを拾ったあと照合が何日か空いても、終局済みの棋譜を取り直す
+        # (日付だけで「もう追わない」と決めると、ここで取りこぼす)
+        stem = stem_of("alpha", "beta", "20261201235900")
+        self.add_record(stem, finished=False)
+        self.server.add_day("2026-12-01", [[game(stem)]])
+        self.run_update("2026-12-01")
+        self.assertEqual(self.events(), [])
+
+        self.add_record(stem)                   # そのあと終局行まで書かれた
+        newer = stem_of("beta", "gamma", "20261205100000")
+        self.add_record(newer)
+        self.server.add_day("2026-12-05", [[game(newer)]])
+        result = self.run_update("2026-12-05", "2026-12-04")
+        self.assertEqual(result.refreshed, 1)
+        self.assertEqual(self.events(), sorted([stem, newer]))
+        self.assertEqual((self.pending(), self.leftovers()), ([], []))
+
+    def test_stalled_file_needs_one_late_refetch_and_no_more(self) -> None:
+        stem = stem_of("alpha", "beta", "20261201120000")
+        self.add_record(stem, finished=False)
+        self.server.add_day("2026-12-01", [[game(stem)]])
+        self.run_update("2026-12-01")
+
+        # 照合が空いた: 次の回の1回の取り直しで、止まっていると分かる
+        self.server.requests.clear()
+        result, lines = self.run_logged("2026-12-05")
+        self.assertEqual(self.server.record_requests(), [record_url(stem)])
+        self.assertEqual(len([ln for ln in lines if "追うのをやめます" in ln]), 1)
+        self.assertEqual(self.pending(), [])
+        self.server.requests.clear()
+        self.run_update("2026-12-06")
+        self.assertEqual(self.server.record_requests(), [])
+
+    def test_unfinished_file_that_still_changes_is_kept_pending(self) -> None:
+        stem = stem_of("alpha", "beta", "20261201120000")
+        self.add_record(stem, finished=False)
+        self.server.add_day("2026-12-01", [[game(stem)]])
+        self.run_update("2026-12-01")
+
+        # 遅い時点の取り直しで中身が変わった (まだ未終局): 止まっていない
+        self.add_record(stem, moves=("+7776FU", "-3334FU", "+2726FU"),
+                        finished=False)
+        result, lines = self.run_logged("2026-12-04")
+        self.assertEqual((result.refreshed, result.kept_unfinished), (1, 1))
+        self.assertEqual([ln for ln in lines if "追うのをやめます" in ln], [])
+        self.assertEqual(self.pending(), ["2026-12-01"])
+
+        # 次の回に変わっていなければ、そこで止まった棋譜と見なす
+        result, lines = self.run_logged("2026-12-05")
+        self.assertEqual(result.refreshed, 0)
+        self.assertEqual(self.pending(), [])
+
+    def test_late_first_download_is_confirmed_by_one_more_fetch(self) -> None:
+        # 初めて取った時点で対局から日数がたっていても、1回は取り直して確かめる
+        stem = stem_of("alpha", "beta", "20261201120000")
+        self.add_record(stem, finished=False)
+        self.server.add_day("2026-12-01", [[game(stem)]])
+        result = self.run_update("2026-12-05", "2026-12-01")
+        self.assertEqual((result.downloaded, result.kept_unfinished), (1, 1))
+        self.assertEqual(self.pending(), ["2026-12-01"])
+        self.server.requests.clear()
+        self.run_update("2026-12-06")
+        self.assertEqual(self.server.record_requests(), [record_url(stem)])
+        self.assertEqual(self.pending(), [])
+
+    def test_stalled_file_does_not_hide_another_failure_on_its_day(
+            self) -> None:
+        stalled = stem_of("alpha", "beta", "20261201120000")
+        lost = stem_of("alpha", "gamma", "20261201130000")
+        self.add_record(stalled, finished=False)
+        self.server.records[record_url(lost)] = urllib.error.URLError("reset")
+        self.server.add_day("2026-12-01", [[game(stalled), game(lost)]])
+        self.run_update("2026-12-01")
+        # 止まった棋譜は見切れても、取れていない棋譜があるので日付は控えに残る
+        result, lines = self.run_logged("2026-12-04")
+        self.assertEqual(self.pending(), ["2026-12-01"])
+        self.assertEqual([ln for ln in lines if "追うのをやめます" in ln], [])
+        self.add_record(lost)
+        result, lines = self.run_logged("2026-12-05")
+        self.assertEqual(self.events(), [lost])
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(len([ln for ln in lines if "追うのをやめます" in ln]), 1)
+
+    def test_day_that_never_completes_is_given_up_after_a_week(self) -> None:
+        stem = stem_of("alpha", "beta", "20261201120000")
+        self.server.add_day("2026-12-01", [[game(stem)]])   # 棋譜は無いまま (404)
+        self.run_update("2026-12-01")
+        self.assertEqual(self.pending(), ["2026-12-01"])
+
+        # 控えにある間 (照合するいちばん新しい日を含めて7日) は取りに行く
+        self.server.requests.clear()
+        result, _lines = self.run_logged("2026-12-07")
+        self.assertEqual(self.server.record_requests(), [record_url(stem)])
+        self.assertEqual((result.expired_days, result.pending_days), (0, 1))
+
+        # それを過ぎたら追わない
+        self.server.requests.clear()
+        result, lines = self.run_logged("2026-12-08")
+        self.assertEqual(self.listed_days(), ["2026-12-08"])
+        self.assertEqual(self.server.record_requests(), [])
+        self.assertEqual(result.expired_days, 1)
+        self.assertEqual(
+            len([ln for ln in lines
+                 if "2026-12-01" in ln and "照合をやめます" in ln]), 1)
+        self.assertEqual((self.pending(), self.leftovers()), ([], []))
+
+    def test_pending_day_inside_a_long_range_is_not_reported_as_given_up(
+            self) -> None:
+        # 7日より長く遡る回 (CLI の --days 30 など) では、控えの日付が照合範囲に
+        # 入っている。その日付は照合しているので「照合をやめます」とは言わない
+        stem = stem_of("alpha", "beta", "20261201120000")
+        self.server.add_day("2026-12-01", [[game(stem)]])   # 棋譜は無いまま (404)
+        self.run_update("2026-12-01")
+        self.assertEqual(self.pending(), ["2026-12-01"])
+
+        self.server.requests.clear()
+        result, lines = self.run_logged("2026-12-10", "2026-12-01")
+        self.assertEqual(self.listed_days(), ["2026-12-01", "2026-12-10"])
+        self.assertEqual(self.server.record_requests(), [record_url(stem)])
+        self.assertEqual(result.expired_days, 0)
+        self.assertEqual([ln for ln in lines if "照合をやめます" in ln], [])
+        self.assertEqual(self.pending(), ["2026-12-01"])    # まだ取れていない
 
     def run_logged(self, *days: str):
         lines: list[str] = []
+        dates = [date.fromisoformat(d) for d in days]
+        self.today = max(dates)
         result = shogizone.update_once(
-            self.db, self.mirror, log_line=lines.append,
-            dates=[date.fromisoformat(d) for d in days])
+            self.db, self.mirror, log_line=lines.append, dates=dates)
         return result, lines
 
     def many_games(self, count: int, day: str = "20261201") -> list[str]:
@@ -461,15 +654,25 @@ class UpdateTests(unittest.TestCase):
         # それまでに取れた分は取り込んで片付ける
         self.assertEqual(result.ingest.added, 1)
         self.assertEqual(self.events(), [stems[0]])
-        self.assertEqual(list(self.mirror.glob("*")), [])
+        self.assertEqual(self.leftovers(), [])
+        # 打ち切った日付も、行かなかった日付も、控えに残る
+        self.assertEqual(self.pending(), ["2026-12-01", "2026-12-02"])
+        self.assertEqual(result.pending_days, 2)
 
-        # 直れば次の回に残りを取る
+        # 直れば次の回に残りを取る (照合範囲が先へ進んでいても)
         for stem in stems[1:4]:
             self.add_record(stem)
-        result, _lines = self.run_logged("2026-12-01")
+        self.server.requests.clear()
+        result, lines = self.run_logged("2026-12-03")
+        self.assertEqual(self.listed_days(),
+                         ["2026-12-01", "2026-12-02", "2026-12-03"])
+        self.assertTrue(any("取り切れなかった日付も照合" in ln
+                            and "2026-12-01, 2026-12-02" in ln for ln in lines))
         self.assertEqual((result.downloaded, result.aborted), (7, False))
         self.assertTrue(result.checked)
         self.assertEqual(self.events(), sorted(stems))
+        self.assertEqual((self.pending(), result.pending_days), ([], 0))
+        self.assertFalse((self.mirror / shogizone.PENDING_FILE).exists())
 
     def test_failures_that_are_not_consecutive_do_not_stop_the_run(self) -> None:
         stems = self.many_games(7)
@@ -532,14 +735,23 @@ class UpdateTests(unittest.TestCase):
                             for line in lines))
         self.assertEqual(self.events(), sorted([stems[0], stems[2]]))
 
+        self.assertEqual(self.pending(), ["2026-12-01"])
+        self.run_update("2026-12-01")       # 保存できるようになれば取れる
+        self.assertEqual(self.events(), sorted(stems))
+        self.assertEqual(self.pending(), [])
+
         # 保存の失敗が続くときは、取得を重ねずに打ち切る
         more = self.many_games(6, day="20261202")
 
         def broken_write(dest, data):
             raise OSError(28, "No space left on device")
 
-        with mock.patch.object(shogizone, "_write_atomic", broken_write):
+        with mock.patch.object(shogizone, "_write_atomic", broken_write), \
+                self.assertLogs("kifudb.shogizone", level="WARNING") as logs:
             result, _lines = self.run_logged("2026-12-02")
+        # 控えも書けないが、回そのものは最後まで進む (警告だけ残す)
+        self.assertTrue(any("控えを書けません" in r.getMessage()
+                            for r in logs.records))
         self.assertTrue(result.aborted)
         self.assertEqual((result.downloaded, result.failed), (0, 3))
         self.assertEqual(self.server.record_requests()[-3:],
@@ -554,14 +766,153 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(
             len([ln for ln in lines if "404" in ln and stems[0] in ln]), 1)
         self.assertEqual(self.events(), [stems[1]])
-        self.assertEqual(list(self.mirror.glob("*")), [])
+        self.assertEqual(self.leftovers(), [])
+        # 一覧にあるのに無かった棋譜は、あとから置かれるかもしれない
+        self.assertEqual(self.pending(), ["2026-12-01"])
+        self.add_record(stems[0])
+        self.run_update("2026-12-05")
+        self.assertEqual(self.events(), sorted(stems))
+        self.assertEqual(self.pending(), [])
 
     def test_days_are_scanned_oldest_first(self) -> None:
         shogizone.update_once(self.db, self.mirror, days=3)
-        listed = [urllib.parse.parse_qs(urllib.parse.urlsplit(u).query)["date"][0]
-                  for u in self.server.requests]
+        listed = self.listed_days()
         self.assertEqual(len(listed), 3)
         self.assertEqual(listed, sorted(listed))
+        # 日付を渡したときも、控えの日付と合わせて古い順
+        self.server.requests.clear()
+        self.run_update("2026-12-03", "2026-12-01", "2026-12-02", "2026-12-01")
+        self.assertEqual(self.listed_days(),
+                         ["2026-12-01", "2026-12-02", "2026-12-03"])
+
+    # --- 取り切れなかった日付の控え (照合範囲の外になっても取りこぼさない) ---
+
+    def test_game_in_progress_is_fetched_after_its_day_leaves_the_range(
+            self) -> None:
+        # 12/08 23:55 に始まり、12/09 の回ではまだ対局中だった対局
+        late = stem_of("alpha", "gamma", "20261208235500")
+        early = stem_of("beta", "gamma", "20261209000010")
+        for stem in (late, early):
+            self.add_record(stem)
+        self.server.add_day("2026-12-08", [[game(late, status="active")]])
+        self.server.add_day("2026-12-09", [[game(early)]])
+        self.run_update("2026-12-08", "2026-12-09")
+        self.assertEqual(self.events(), [early])
+        self.assertEqual(self.pending(), ["2026-12-08"])
+
+        # 次の回の照合範囲に 12/08 が入っていなくても、控えから照合して取る
+        self.server.add_day("2026-12-08", [[game(late)]])
+        self.server.requests.clear()
+        result, lines = self.run_logged("2026-12-10", "2026-12-11")
+        self.assertEqual(self.listed_days(),
+                         ["2026-12-08", "2026-12-10", "2026-12-11"])
+        self.assertEqual(self.server.record_requests(), [record_url(late)])
+        self.assertEqual(self.events(), sorted([late, early]))
+        self.assertTrue(any("取り切れなかった日付も照合" in ln
+                            and "2026-12-08" in ln for ln in lines))
+        self.assertEqual((self.pending(), result.pending_days), ([], 0))
+
+        # 取り切れた日付には、もう行かない
+        self.server.requests.clear()
+        self.run_update("2026-12-11", "2026-12-12")
+        self.assertEqual(self.listed_days(), ["2026-12-11", "2026-12-12"])
+
+    def test_one_failed_download_is_retried_after_its_day_leaves_the_range(
+            self) -> None:
+        # 照合範囲のいちばん古い日の棋譜が、1件だけ一時的に失敗する
+        old = stem_of("alpha", "gamma", "20261208235500")
+        new = stem_of("beta", "gamma", "20261210100000")
+        self.add_record(new)
+        self.server.records[record_url(old)] = TimeoutError("timed out")
+        self.server.add_day("2026-12-08", [[game(old)]])
+        self.server.add_day("2026-12-10", [[game(new)]])
+        result = self.run_update("2026-12-08", "2026-12-09", "2026-12-10")
+        self.assertEqual((result.failed, result.aborted), (1, False))
+        self.assertEqual(self.events(), [new])
+        self.assertEqual(self.pending(), ["2026-12-08"])
+
+        # 翌日の照合範囲は 12/09 からだが、12/08 も照合し直して取る
+        self.add_record(old)
+        result = self.run_update("2026-12-09", "2026-12-10", "2026-12-11")
+        self.assertEqual((result.downloaded, result.failed), (1, 0))
+        self.assertEqual(self.events(), sorted([old, new]))
+        self.assertEqual(self.pending(), [])
+
+    def test_day_whose_list_failed_is_scanned_again(self) -> None:
+        missed = stem_of("alpha", "beta", "20261208120000")
+        self.add_record(missed)
+        self.server.pages[("2026-12-08", None)] = self.http_error(503)
+        result = self.run_update("2026-12-08", "2026-12-09")
+        self.assertEqual((result.index_errors, result.days_listed), (1, 1))
+        self.assertEqual(self.pending(), ["2026-12-08"])
+
+        self.server.add_day("2026-12-08", [[game(missed)]])
+        self.run_update("2026-12-10")
+        self.assertEqual(self.events(), [missed])
+        self.assertEqual(self.pending(), [])
+
+    def test_list_that_could_not_be_read_to_the_end_is_scanned_again(
+            self) -> None:
+        first = stem_of("alpha", "beta", "20261208120000")
+        second = stem_of("alpha", "gamma", "20261208110000")
+        for stem in (first, second):
+            self.add_record(stem)
+        # 2ページ目があると言うのに、次ページの指定が進まない
+        self.server.pages[("2026-12-08", None)] = {
+            "games": [game(first)], "has_more": True, "next_cursor": 1000}
+        self.server.pages[("2026-12-08", "1000")] = {
+            "games": [], "has_more": True, "next_cursor": 1000}
+        self.run_update("2026-12-08")
+        self.assertEqual(self.events(), [first])
+        self.assertEqual(self.pending(), ["2026-12-08"])
+
+        self.server.add_day("2026-12-08", [[game(first)], [game(second)]])
+        self.run_update("2026-12-10")
+        self.assertEqual(self.events(), sorted([first, second]))
+        self.assertEqual(self.pending(), [])
+
+    def test_days_left_by_an_unexpected_error_are_scanned_again(self) -> None:
+        stems = self.many_games(2, day="20261208")
+        more = self.many_games(1, day="20261209")
+        answers = dict(self.server.records)
+
+        def crashing(url, since_mtime=None):
+            if url.endswith(urllib.parse.quote(f"{stems[1]}.csa", safe="+")):
+                raise RuntimeError("想定外")
+            return self.server(url, since_mtime)
+
+        with mock.patch.object(shogizone, "http_get", crashing):
+            with self.assertRaises(RuntimeError):
+                self.run_update("2026-12-08", "2026-12-09")
+        # 例外で抜けても、取り切れたと確かめられなかった日付は控えに残る
+        self.assertEqual(self.pending(), ["2026-12-08", "2026-12-09"])
+
+        self.assertEqual(answers, self.server.records)
+        self.run_update("2026-12-10")
+        self.assertEqual(self.events(), sorted(stems + more))
+        self.assertEqual(self.pending(), [])
+
+    def test_pending_file_format_and_unreadable_file(self) -> None:
+        path = self.mirror / shogizone.PENDING_FILE
+        self.server.pages[("2026-12-08", None)] = self.http_error(503)
+        self.server.pages[("2026-12-07", None)] = self.http_error(503)
+        self.run_update("2026-12-08", "2026-12-07", "2026-12-09")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                         ["2026-12-07", "2026-12-08"])
+
+        # 読めない控えは無いものとして進め、その回の結果で書き直す
+        for raw in (b"{broken", b'{"2026-12-07": 1}', b'["2026-13-40"]',
+                    b"[20261207]", b"\xff\xfe"):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                with self.assertLogs("kifudb.shogizone", level="WARNING"):
+                    self.assertEqual(
+                        shogizone.load_pending_days(self.mirror), set())
+                self.server.requests.clear()
+                with self.assertLogs("kifudb.shogizone", level="WARNING"):
+                    self.run_update("2026-12-09")
+                self.assertEqual(self.listed_days(), ["2026-12-09"])
+                self.assertFalse(path.exists())     # 12/09 は取り切れている
 
     def test_days_behind(self) -> None:
         self.assertIsNone(shogizone.days_behind(self.db))
