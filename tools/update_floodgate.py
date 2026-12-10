@@ -31,7 +31,9 @@ def main() -> None:
     parser.add_argument("--mirror", default=str(DEFAULT_MIRROR),
                         help=f"一時保存フォルダ (既定: {DEFAULT_MIRROR})")
     parser.add_argument("--days", type=int, default=2,
-                        help="今日から遡って照合する日数 (既定: 2)")
+                        help="今日から遡って照合する日数 (既定: 2)。"
+                             "取り切れなかった日付は一時保存フォルダに控えてあり、"
+                             "この日数の外でも次の回に照合する (7日まで)")
     parser.add_argument("--jitter", type=int, default=0, metavar="SEC",
                         help="開始前に 0〜SEC 秒のランダムな待ちを入れる (既定: 0)")
     parser.add_argument("--log", default=None, help="ログファイル")
